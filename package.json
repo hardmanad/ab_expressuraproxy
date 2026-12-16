@@ -1,0 +1,21 @@
+{
+  "name": "expressuraproxy",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Headless Adobe App Builder application for Express URA Proxy.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "precheck": "node --check actions/workfront-proxy/versioning.js && node --check test/versioning.test.js",
+    "check": "node --check actions/oauth-session/index.js && node --check actions/oauth-session/session.js && node --check actions/oauth-session/storage.js && node --check actions/oauth-session/cleanup.js && node --check test/oauth-session.test.js && node --check actions/oauth-code-exchange/index.js && node --check actions/approval-proxy/index.js && node --check actions/approval-proxy/validation.js && node --check actions/approval-proxy/authentication.js && node --check actions/approval-proxy/transport.js && node --check actions/workfront-proxy/index.js && node --check actions/workfront-proxy/validation.js && node --check actions/workfront-proxy/identity.js && node --check actions/workfront-proxy/storage.js && node --check actions/workfront-proxy/uploads.js && node --check actions/workfront-proxy/worker.js && node --check actions/workfront-proxy/cleanup.js && node --check actions/workfront-deletions/index.js && node --check actions/workfront-deletions/validation.js && node --check actions/workfront-deletions/storage.js && node --check scripts/configure-action.js && node --check test/oauth-code-exchange.test.js && node --check test/approval-proxy.test.js && node --check test/workfront-proxy.test.js && node --check test/workfront-uploads.test.js && node --check test/workfront-deletions.test.js",
+    "test": "node --test test/*.test.js",
+    "build": "aio app build",
+    "deploy": "aio app deploy"
+  },
+  "dependencies": {
+    "@adobe/aio-lib-core-logging": "^3.0.2",
+    "@adobe/aio-lib-files": "^4.1.4"
+  }
+}

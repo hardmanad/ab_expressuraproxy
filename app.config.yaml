@@ -1,0 +1,115 @@
+application:
+  actions: actions
+  hooks:
+    pre-app-build: node scripts/configure-action.js
+  runtimeManifest:
+    packages:
+      expressuraproxy:
+        actions:
+          workfront-delete-events:
+            function: actions/workfront-deletions/index.js
+            web: 'raw'
+            runtime: nodejs:22
+            inputs:
+              WORKFRONT_DELETE_WEBHOOK_TOKEN: $WORKFRONT_DELETE_WEBHOOK_TOKEN
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              web-custom-options: true
+          oauth-session:
+            function: actions/oauth-session/index.js
+            web: 'raw'
+            runtime: nodejs:22
+            inputs:
+              OAUTH_WEB_CLIENT_SECRET: $OAUTH_WEB_CLIENT_SECRET
+              OAUTH_TOKEN_ENCRYPTION_KEY: $OAUTH_TOKEN_ENCRYPTION_KEY
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              web-custom-options: true
+              provide-api-key: true
+          oauth-session-cleanup:
+            function: actions/oauth-session/cleanup.js
+            web: false
+            runtime: nodejs:22
+            limits:
+              timeout: 600000
+              memory: 256
+              logs: 0
+            annotations:
+              provide-api-key: true
+          oauth-code-exchange:
+            function: actions/oauth-code-exchange/index.js
+            web: 'raw'
+            runtime: nodejs:22
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              web-custom-options: true
+          approval-proxy:
+            function: actions/approval-proxy/index.js
+            web: 'raw'
+            runtime: nodejs:22
+            limits:
+              timeout: 60000
+              memory: 256
+            annotations:
+              # POST invokes the Adobe IMS validator explicitly so auth errors retain CORS.
+              web-custom-options: true
+              provide-api-key: true
+          workfront-proxy:
+            function: actions/workfront-proxy/index.js
+            web: 'raw'
+            runtime: nodejs:22
+            limits:
+              timeout: 60000
+              memory: 256
+            annotations:
+              web-custom-options: true
+              provide-api-key: true
+          workfront-upload-worker:
+            function: actions/workfront-proxy/worker.js
+            web: false
+            runtime: nodejs:22
+            limits:
+              timeout: 600000
+              memory: 256
+              logs: 0
+            annotations:
+              provide-api-key: true
+          workfront-upload-cleanup:
+            function: actions/workfront-proxy/cleanup.js
+            web: false
+            runtime: nodejs:22
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              provide-api-key: true
+        triggers:
+          oauth-session-cleanup-timer:
+            feed: /whisk.system/alarms/interval
+            inputs:
+              minutes: 15
+              trigger_payload: '{}'
+          workfront-upload-cleanup-timer:
+            feed: /whisk.system/alarms/interval
+            inputs:
+              minutes: 15
+              trigger_payload: '{}'
+        rules:
+          oauth-session-cleanup-rule:
+            trigger: oauth-session-cleanup-timer
+            action: oauth-session-cleanup
+          workfront-upload-cleanup-rule:
+            trigger: workfront-upload-cleanup-timer
+            action: workfront-upload-cleanup
