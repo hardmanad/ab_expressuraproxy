@@ -1,9 +1,10 @@
 const { randomUUID } = require('node:crypto')
 const createLogger = require('@adobe/aio-lib-core-logging')
-const { ProxyError, validateConfig: validateHost } = require('../approval-proxy/validation')
+const { ProxyError, serviceMode, validateConfig: validateHost } = require('../approval-proxy/validation')
 const { parseBody, validateIdentityConfig } = require('../workfront-proxy/validation')
 const { validateConfig: validateOrigins } = require('../oauth-code-exchange')
 const { secrets, createService } = require('./session')
+const { WORKFRONT_HOST } = require('../tenant-registry')
 
 const HEADERS = ['content-type']
 const FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query',
@@ -46,15 +47,25 @@ function checkRequest (params, config, headers) {
   const fields = {
     exchange: ['operation', 'code', 'codeVerifier', 'redirectUri'],
     resume: ['operation', 'sessionId'],
-    disconnect: ['operation', 'sessionId']
+    disconnect: ['operation', 'sessionId'],
+    exchangeTenant: ['operation', 'host', 'code', 'codeVerifier', 'redirectUri'],
+    resumeTenant: ['operation', 'host', 'sessionId'],
+    disconnectTenant: ['operation', 'host', 'sessionId']
   }
   if (typeof input.operation !== 'string' || !Object.hasOwn(fields, input.operation) ||
       Object.keys(input).some(key => !fields[input.operation].includes(key)) ||
-      (input.operation === 'exchange'
+      (['exchange', 'exchangeTenant'].includes(input.operation)
         ? typeof input.code !== 'string' || !/^[^\s\u0000-\u001f\u007f]{1,4096}$/.test(input.code) ||
           typeof input.codeVerifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier) || !REDIRECTS.has(input.redirectUri)
         : typeof input.sessionId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.sessionId))) {
     throw new ProxyError(400, 'INVALID_INPUT', 'Supply exactly the documented exchange, resume or disconnect fields.')
+  }
+  const tenant = input.operation.endsWith('Tenant')
+  if ((serviceMode(config) === 'multiTenant') !== tenant) {
+    throw new ProxyError(503, 'TENANT_SESSION_UNAVAILABLE', 'Use the session operations for this service profile. Legacy sessions cannot be used as tenant sessions.')
+  }
+  if (tenant && (typeof input.host !== 'string' || !WORKFRONT_HOST.test(input.host))) {
+    throw new ProxyError(400, 'INVALID_INPUT', 'Supply the canonical registered Workfront hostname, without a URL, port or path.')
   }
   return input
 }

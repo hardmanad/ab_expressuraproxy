@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { prepareConfiguration } = require('../scripts/configure-action')
+const { directRuntimeActionUrls } = require('../scripts/build-admin-web')
 
 const environment = {
   WORKFRONT_HOST: 'tenant.my.workfront.adobe.com',
@@ -35,4 +36,26 @@ test('build configuration coordinates OAuth clients, organization and ownership 
   assert.deepEqual(result['approval-proxy'].origins, ['https://localhost:5241'])
   assert.ok(!JSON.stringify(result).includes('synthetic-private'))
   assert.ok(!JSON.stringify(result).includes('synthetic-runtime-auth'))
+  assert.deepEqual(result['publisher-admin'], { enabled: false, users: [], origins: [] })
+})
+
+test('publisher UI uses the selected namespace direct Runtime URL without rewriting unrelated actions or bundling credentials', () => {
+  const urls = {
+    api: 'https://stage.adobeio-static.net/api/v1/web/publisher-admin/api',
+    'publisher-admin/api': 'https://stage.adobeio-static.net/api/v1/web/publisher-admin/api',
+    'other/action': 'https://existing.example.com/keep'
+  }
+  const result = directRuntimeActionUrls(urls, {
+    namespace: 'publisher-stage', apiversion: 'v1', auth: 'synthetic-private-runtime-credential'
+  })
+  assert.equal(result['publisher-admin/api'], 'https://publisher-stage.adobeioruntime.net/api/v1/web/publisher-admin/api')
+  assert.equal(result.api, result['publisher-admin/api'])
+  assert.equal(result['other/action'], urls['other/action'])
+  assert.ok(!JSON.stringify(result).includes('synthetic-private'))
+  assert.notEqual(result.api, urls.api)
+  assert.equal(directRuntimeActionUrls(urls, { namespace: 'publisher-production', apiversion: 'v1' })['publisher-admin/api'],
+    'https://publisher-production.adobeioruntime.net/api/v1/web/publisher-admin/api')
+  for (const runtime of [{}, { namespace: 'other.example.com', apiversion: 'v1' }, { namespace: 'publisher-stage', apiversion: 'v2' }]) {
+    assert.throws(() => directRuntimeActionUrls(urls, runtime), /configured Adobe Runtime namespace/)
+  }
 })

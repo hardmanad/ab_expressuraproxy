@@ -6,9 +6,84 @@ application:
     packages:
       expressuraproxy:
         actions:
+          tenant-deletion-receipt-cleanup:
+            function: actions/tenant-deletion-cleanup.js
+            web: false
+            runtime: nodejs:22
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              provide-api-key: true
+          database-status:
+            function: actions/database/index.js
+            web: false
+            runtime: nodejs:22
+            inputs:
+              ADOBE_S2S_CLIENT_ID: $ADOBE_S2S_CLIENT_ID
+              ADOBE_S2S_CLIENT_SECRET: $ADOBE_S2S_CLIENT_SECRET
+              ADOBE_S2S_SCOPES: $ADOBE_S2S_SCOPES
+              IMS_ORG_ID: $IMS_ORG_ID
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              include-ims-credentials: true
+          database-maintenance:
+            function: actions/database/maintenance.js
+            web: false
+            runtime: nodejs:22
+            inputs:
+              ADOBE_S2S_CLIENT_ID: $ADOBE_S2S_CLIENT_ID
+              ADOBE_S2S_CLIENT_SECRET: $ADOBE_S2S_CLIENT_SECRET
+              ADOBE_S2S_SCOPES: $ADOBE_S2S_SCOPES
+              IMS_ORG_ID: $IMS_ORG_ID
+            limits:
+              timeout: 600000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              include-ims-credentials: true
+          database-delete-worker:
+            function: actions/database/background.js
+            web: false
+            runtime: nodejs:22
+            inputs:
+              ADOBE_S2S_CLIENT_ID: $ADOBE_S2S_CLIENT_ID
+              ADOBE_S2S_CLIENT_SECRET: $ADOBE_S2S_CLIENT_SECRET
+              ADOBE_S2S_SCOPES: $ADOBE_S2S_SCOPES
+              IMS_ORG_ID: $IMS_ORG_ID
+            limits:
+              timeout: 600000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              include-ims-credentials: true
+          database-recovery-sweep:
+            function: actions/database/background.js
+            web: false
+            runtime: nodejs:22
+            inputs:
+              ADOBE_S2S_CLIENT_ID: $ADOBE_S2S_CLIENT_ID
+              ADOBE_S2S_CLIENT_SECRET: $ADOBE_S2S_CLIENT_SECRET
+              ADOBE_S2S_SCOPES: $ADOBE_S2S_SCOPES
+              IMS_ORG_ID: $IMS_ORG_ID
+            limits:
+              timeout: 600000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              include-ims-credentials: true
           workfront-delete-events:
             function: actions/workfront-deletions/index.js
-            web: 'raw'
+            web: raw
             runtime: nodejs:22
             inputs:
               WORKFRONT_DELETE_WEBHOOK_TOKEN: $WORKFRONT_DELETE_WEBHOOK_TOKEN
@@ -18,10 +93,12 @@ application:
               logs: 0
             annotations:
               final: true
+              include-ims-credentials: true
               web-custom-options: true
+              provide-api-key: true
           oauth-session:
             function: actions/oauth-session/index.js
-            web: 'raw'
+            web: raw
             runtime: nodejs:22
             inputs:
               OAUTH_WEB_CLIENT_SECRET: $OAUTH_WEB_CLIENT_SECRET
@@ -46,7 +123,7 @@ application:
               provide-api-key: true
           oauth-code-exchange:
             function: actions/oauth-code-exchange/index.js
-            web: 'raw'
+            web: raw
             runtime: nodejs:22
             limits:
               timeout: 60000
@@ -56,23 +133,28 @@ application:
               web-custom-options: true
           approval-proxy:
             function: actions/approval-proxy/index.js
-            web: 'raw'
+            web: raw
             runtime: nodejs:22
             limits:
               timeout: 60000
               memory: 256
             annotations:
-              # POST invokes the Adobe IMS validator explicitly so auth errors retain CORS.
+              final: true
+              include-ims-credentials: true
               web-custom-options: true
               provide-api-key: true
           workfront-proxy:
             function: actions/workfront-proxy/index.js
-            web: 'raw'
+            web: raw
             runtime: nodejs:22
+            inputs:
+              OAUTH_TOKEN_ENCRYPTION_KEY: $OAUTH_TOKEN_ENCRYPTION_KEY
             limits:
               timeout: 60000
               memory: 256
             annotations:
+              final: true
+              include-ims-credentials: true
               web-custom-options: true
               provide-api-key: true
           workfront-upload-worker:
@@ -84,6 +166,8 @@ application:
               memory: 256
               logs: 0
             annotations:
+              final: true
+              include-ims-credentials: true
               provide-api-key: true
           workfront-upload-cleanup:
             function: actions/workfront-proxy/cleanup.js
@@ -96,6 +180,16 @@ application:
             annotations:
               provide-api-key: true
         triggers:
+          tenant-deletion-receipt-timer:
+            feed: /whisk.system/alarms/interval
+            inputs:
+              minutes: 15
+              trigger_payload: '{}'
+          database-recovery-timer:
+            feed: /whisk.system/alarms/interval
+            inputs:
+              minutes: 1
+              trigger_payload: '{}'
           oauth-session-cleanup-timer:
             feed: /whisk.system/alarms/interval
             inputs:
@@ -107,9 +201,46 @@ application:
               minutes: 15
               trigger_payload: '{}'
         rules:
+          tenant-deletion-receipt-rule:
+            trigger: tenant-deletion-receipt-timer
+            action: tenant-deletion-receipt-cleanup
+          database-recovery-rule:
+            trigger: database-recovery-timer
+            action: database-recovery-sweep
           oauth-session-cleanup-rule:
             trigger: oauth-session-cleanup-timer
             action: oauth-session-cleanup
           workfront-upload-cleanup-rule:
             trigger: workfront-upload-cleanup-timer
             action: workfront-upload-cleanup
+    database:
+      auto-provision: false
+      region: amer
+extensions:
+  dx/excshell/1:
+    operations:
+      view:
+        - type: web
+          impl: index.html
+    actions: actions
+    web: src/dx-excshell-1/web-src
+    hooks:
+      pre-app-build: node scripts/configure-action.js
+      build-static: scripts/build-admin-web.js
+    runtimeManifest:
+      packages:
+        publisher-admin:
+          actions:
+            api:
+              function: actions/publisher-admin/index.js
+              web: 'yes'
+              runtime: nodejs:22
+              limits:
+                timeout: 60000
+                memory: 256
+                logs: 0
+              annotations:
+                include-ims-credentials: true
+                require-adobe-auth: true
+                web-custom-options: true
+                provide-api-key: true

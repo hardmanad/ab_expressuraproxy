@@ -2,9 +2,11 @@ const { createHash } = require('node:crypto')
 const { readBody } = require('../approval-proxy/transport')
 const { ProxyError, validateIdentityConfig } = require('./validation')
 
-async function verifiedSubject (headers, fetch = globalThis.fetch) {
+async function verifiedSubject (headers, fetch = globalThis.fetch, clientId) {
   try {
-    const response = await fetch('https://ims-na1.adobelogin.com/ims/userinfo/v2', {
+    const url = new URL('https://ims-na1.adobelogin.com/ims/userinfo/v2')
+    if (clientId !== undefined) url.searchParams.set('client_id', clientId)
+    const response = await fetch(url.toString(), {
       headers: { Authorization: headers.authorization, Accept: 'application/json' },
       signal: AbortSignal.timeout(5000), redirect: 'manual', credentials: 'omit'
     })

@@ -17,6 +17,10 @@ class UploadStore {
     this.fetch = fetch
   }
 
+  objectKey (id, kind) {
+    return objectKey(id, kind)
+  }
+
   async capability (key, permissions, seconds = 60, urlType = 'external') {
     const url = await this.files.generatePresignURL(key, { permissions, expiryInSeconds: seconds, urlType })
     const parsed = new URL(url)
@@ -82,7 +86,7 @@ class UploadStore {
   }
 
   async properties (id, kind = 'staging', signal) {
-    const response = await this.request(objectKey(id, kind), 'r', { method: 'HEAD', headers: { 'Cache-Control': 'no-cache' }, signal })
+    const response = await this.request(this.objectKey(id, kind), 'r', { method: 'HEAD', headers: { 'Cache-Control': 'no-cache' }, signal })
     if (response.status !== 200) {
       throw new ProxyError(response.status === 404 ? 409 : 503, response.status === 404 ? 'UPLOAD_INCOMPLETE' : 'STORAGE_UNAVAILABLE',
         'The staged file could not be verified.')
@@ -96,8 +100,8 @@ class UploadStore {
   }
 
   async seal (record, signal) {
-    const source = await this.capability(objectKey(record.uploadId, 'staging'), 'r', 600, 'internal')
-    const response = await this.request(objectKey(record.uploadId, 'sealed'), 'w', {
+    const source = await this.capability(this.objectKey(record.uploadId, 'staging'), 'r', 600, 'internal')
+    const response = await this.request(this.objectKey(record.uploadId, 'sealed'), 'w', {
       method: 'PUT', signal, body: '', headers: {
         'x-ms-copy-source': source.url, 'x-ms-source-if-match': record.sourceETag, 'If-None-Match': '*'
       }
@@ -121,7 +125,7 @@ class UploadStore {
 
   async remove (id) {
     for (const kind of ['staging', 'sealed']) {
-      const key = objectKey(id, kind)
+      const key = this.objectKey(id, kind)
       const response = await this.request(key, 'd', { method: 'DELETE' })
       await response.body?.cancel()
       if (![202, 404].includes(response.status)) throw new ProxyError(503, 'UPLOAD_CLEANUP_FAILED', 'Storage rejected targeted staging cleanup.')

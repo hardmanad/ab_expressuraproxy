@@ -5,9 +5,16 @@ const { readBody } = require('../approval-proxy/transport')
 const { ProxyError, UPLOAD_OPERATIONS, validateConfig, parseBody, validateInput, validateToken } = require('./validation')
 const { verifiedOwner } = require('./identity')
 const { createUploadService } = require('./uploads')
+const { serviceMode } = require('../approval-proxy/validation')
+const { verifiedTenantPrincipal, tenantDescriptor, tenantToken, assertTenantOperation, findTenantConnection } = require('../tenancy')
+const { diagnoseSignIn } = require('./diagnostics')
+const { checkTenantSetup, verifyWorkfrontIdentity, assertRegisteredBinding, resolveWorkfrontTenant } = require('./tenant-setup')
+const { createTenantRegistry } = require('../tenant-registry')
+const { createIndividualPrincipalVerifier } = require('../tenant-identity')
+const { TenantSubscriptionStore, provisionSubscriptions, subscriptionHealth, healthNeedsAttention } = require('../tenant-subscriptions')
 
 const ALLOWED_HEADERS = ['content-type', 'authorization', 'x-gw-ims-org-id', 'x-workfront-access-token']
-const PLATFORM_FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query'])
+const PLATFORM_FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query', 'OAUTH_TOKEN_ENCRYPTION_KEY'])
 const DOCUMENT_CREATE_TIMEOUT_MS = 30000
 
 function headersOf (params) {
@@ -48,13 +55,32 @@ function checkRequest (params, config) {
   if (typeof headers.authorization !== 'string' || !/^Bearer [^\s\u0000-\u001f\u007f]{1,8185}$/i.test(headers.authorization)) {
     throw new ProxyError(401, 'INVOCATION_AUTH_REQUIRED', 'An Adobe IMS bearer token is required.')
   }
-  if (headers['x-gw-ims-org-id'] !== config.imsOrg) {
-    throw new ProxyError(403, 'INVOCATION_PERMISSION_DENIED', 'The configured IMS organization is required.')
-  }
   if (typeof headers['content-type'] !== 'string' || !/^application\/json(?:\s*;.*)?$/i.test(headers['content-type'])) {
+    checkOrganization(headers, config)
     throw new ProxyError(415, 'JSON_REQUIRED', 'Content-Type must be application/json.')
   }
-  return validateInput(parseBody(params.__ow_body), config)
+  let body
+  try {
+    body = parseBody(params.__ow_body)
+  } catch (error) {
+    if (!(error instanceof ProxyError)) throw error
+    // Preserve organization-error precedence for malformed ordinary requests.
+    checkOrganization(headers, config)
+    throw error
+  }
+  if (!['diagnoseSignIn', 'listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenant', 'provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions',
+    'getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(body.operation)) checkOrganization(headers, config)
+  return validateInput(body, config)
+}
+
+function checkOrganization (headers, config) {
+  if (serviceMode(config) === 'multiTenant' &&
+      (typeof headers['x-gw-ims-org-id'] !== 'string' || !/^[a-fA-F0-9]{24}@AdobeOrg$/.test(headers['x-gw-ims-org-id']))) {
+    throw new ProxyError(401, 'INVOCATION_AUTH_REQUIRED', 'An Adobe IMS organization is required.')
+  }
+  if (serviceMode(config) === 'singleTenant' && headers['x-gw-ims-org-id'] !== config.imsOrg) {
+    throw new ProxyError(403, 'INVOCATION_PERMISSION_DENIED', 'The configured IMS organization is required.')
+  }
 }
 
 function uncertain (upstreamStatus) {
@@ -70,6 +96,7 @@ function httpError (status, retryAfter) {
     403: [403, 'WORKFRONT_PERMISSION_DENIED', 'Workfront denied access to this operation.'],
     404: [404, 'WORKFRONT_NOT_FOUND', 'The Workfront resource was not found.'],
     409: [409, 'WORKFRONT_CONFLICT', 'Workfront reported a resource conflict.'],
+    422: [422, 'WORKFRONT_INVALID_REQUEST', 'Workfront could not process the request parameters.'],
     429: [429, 'WORKFRONT_RATE_LIMITED', 'Workfront rate-limited the request.']
   }
   const [outer, code, message] = mappings[status] ?? [502, 'WORKFRONT_UNAVAILABLE', 'Workfront could not complete the operation.']
@@ -131,7 +158,10 @@ function normalizeData (data, input, status) {
 }
 
 function readOnly (input) {
-  return input.method === 'GET' && ['search', 'count', 'report', 'metadata'].includes(input.segments.at(-1).toLowerCase()) &&
+  return input.method === 'GET' && (['search', 'count', 'report', 'metadata'].includes(input.segments.at(-1).toLowerCase()) ||
+    (input.segments.length === 1 && input.segments[0] === 'session') ||
+    (input.segments.length === 2 && (/^[a-fA-F0-9]{32}$/.test(input.segments[1]) ||
+      (input.segments[0].toLowerCase() === 'cust' && input.segments[1] === 'currentCustomer')))) &&
     ![...input.url.searchParams.keys()].some(key => key.toLowerCase() === 'action')
 }
 
@@ -152,7 +182,7 @@ async function apiRequest (input, token, fetch, timeout, requestId) {
     status = upstream.status
     if (status >= 300 && status < 400) {
       await upstream.body?.cancel()
-      throw new ProxyError(502, 'WORKFRONT_REDIRECT_REJECTED', 'Workfront redirects are not followed.', { upstreamStatus: status, reconciliationRequired: true })
+      throw new ProxyError(502, 'WORKFRONT_REDIRECT_REJECTED', 'Workfront redirects are not followed.', { upstreamStatus: status, reconciliationRequired: !readOnly(input) })
     }
     if (status < 200 || status >= 300) {
       await upstream.body?.cancel()
@@ -215,6 +245,41 @@ function redact (body, headers) {
   return result
 }
 
+function createIdentityServices (headers, config, fetch, requestId) {
+    let individual
+    let workfrontSession
+    return {
+      fetch,
+      get session () { return workfrontSession },
+      verifyIndividual: async () => {
+        if (individual) return individual
+        const verify = createIndividualPrincipalVerifier(config, fetch)
+        if (!verify) throw new ProxyError(503, 'TENANT_SERVICES_UNAVAILABLE', 'Individual Adobe identity verification is not configured.')
+        individual = await verify(headers)
+        return individual
+      },
+      readCurrentCustomer: async host => {
+        const request = validateInput({
+          operation: 'apiRequest', tokenType: 'Bearer', method: 'GET',
+          path: 'cust/currentCustomer', query: { fields: 'imsOrgID' }
+        }, { ...config, host, version: '21.0' })
+        request.url.pathname = '/attask/api/unsupported/cust/currentCustomer'
+        return (await apiRequest(request, validateToken(headers.authorization.replace(/^Bearer /i, '')),
+          fetch, Math.min(config.timeout, 5000), requestId)).data
+      },
+      readWorkfrontSession: async host => {
+        // Session routes remain forbidden in caller-controlled REST requests.
+        const request = {
+          method: 'GET', tokenType: 'Bearer', segments: ['session'],
+          url: new URL(`https://${host}/attask/api/v21.0/session`)
+        }
+        workfrontSession = (await apiRequest(request, validateToken(headers.authorization.replace(/^Bearer /i, '')),
+          fetch, Math.min(config.timeout, 5000), requestId)).data
+        return workfrontSession
+      }
+    }
+}
+
 function createAction (config, dependencies = {}) {
   const fetch = dependencies.fetch ?? globalThis.fetch
   const validateIMS = dependencies.validateIMS ?? (headers => validateInvocation(headers, fetch))
@@ -223,12 +288,195 @@ function createAction (config, dependencies = {}) {
     const requestId = randomUUID()
     const started = Date.now()
     const headers = headersOf(params)
+    const setupServices = createIdentityServices(headers, config, fetch, requestId)
     let input
     let result
     try {
       input = checkRequest(params, config)
       if (input === null) {
         result = response(200, { requestId }, headers.origin, config)
+      } else if (['getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(input.operation)) {
+        const destructive = input.operation !== 'getTenantDeletionContext'
+        const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, destructive)
+        if (destructive && input.imsOrgId !== binding.organizationId) {
+          throw new ProxyError(403, 'TENANT_CONNECTION_MISMATCH', 'The selected organization does not match the freshly verified Workfront customer.')
+        }
+        const registry = dependencies.tenantRegistry ?? dependencies.registry ?? await createTenantRegistry(config, {
+          files: dependencies.registryFiles, fetch: dependencies.registryFetch
+        })
+        const service = require('../tenant-deletion').createTenantDeletionService(config, registry, { ...dependencies, fetch })
+        const data = input.operation === 'getTenantDeletionContext'
+          ? await service.context(binding, setupServices.session.isAdmin)
+          : input.operation === 'startTenantDeletion'
+            ? await service.start(binding, input)
+            : await service.continueDeletion(binding, input, setupServices.session.sessionID)
+        result = response(200, { requestId, data }, headers.origin, config)
+      } else if (input.operation === 'listTenantOrganizations') {
+        const principal = await verifiedTenantPrincipal(headers, config, dependencies)
+        result = response(200, { requestId, data: {
+          verificationOnly: true, serviceMode: 'multiTenant',
+          organizations: principal.organizationIds.map(organizationId => ({ organizationId }))
+        } }, headers.origin, config)
+      } else if (input.operation === 'checkTenantSetup') {
+        const data = await checkTenantSetup(headers, input.host, config, setupServices)
+        result = response(200, { requestId, data }, headers.origin, config)
+      } else if (['provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions'].includes(input.operation)) {
+        const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, true)
+        const connection = await findTenantConnection(binding.organizationId, config, dependencies)
+        assertRegisteredBinding(connection, binding)
+        if (input.operation !== 'provisionTenantSubscriptions' &&
+            (input.tenantId !== connection.tenantId || input.connectionId !== connection.connectionId)) {
+          throw new ProxyError(409, 'TENANT_CONNECTION_CHANGED', 'The administrator operation does not match the current tenant connection. Refresh the connected account.')
+        }
+        const files = dependencies.subscriptionFiles ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
+        const store = new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
+        const data = await provisionSubscriptions(config, connection, setupServices.session?.sessionID, {
+          store, key: dependencies.subscriptionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY, fetch
+        }, input.operation === 'checkTenantSubscriptionHealth' ? 'check' : input.operation === 'repairTenantSubscriptions' ? 'repair' : 'provision')
+        result = response(200, { requestId, data }, headers.origin, config)
+      } else if (['registerTenantConnection', 'connectTenant'].includes(input.operation)) {
+        const registering = input.operation === 'registerTenantConnection'
+        const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, registering)
+        let connection
+        if (registering) {
+          const registry = dependencies.tenantRegistry ?? await createTenantRegistry(config, {
+            files: dependencies.registryFiles, fetch: dependencies.registryFetch
+          })
+          const reserved = await registry.beginConnection({
+            organizationId: binding.organizationId, customerId: binding.customerId, host: binding.host
+          })
+          if (reserved.state === 'pending') {
+            await (dependencies.initializeDatabaseEnrollment ?? require('../database/enrollment').initializeDatabaseEnrollment)(
+              config, reserved, { ...dependencies, registry })
+          }
+          connection = await registry.activateConnection(binding.organizationId, reserved.connectionId)
+        } else {
+          connection = await findTenantConnection(binding.organizationId, config, dependencies)
+        }
+        assertRegisteredBinding(connection, binding)
+        result = response(200, { requestId, data: {
+          serviceMode: 'multiTenant', registered: true, ...tenantDescriptor({
+            ...connection, organizationId: binding.organizationId
+          })
+        } }, headers.origin, config)
+      } else if (input.operation === 'diagnoseSignIn') {
+        const data = await diagnoseSignIn(headers, config, {
+          ...dependencies, fetch, validateIMS,
+          readWorkfront: async host => {
+            const request = validateInput({
+              operation: 'apiRequest', tokenType: 'Bearer', method: 'GET', path: 'PROJ/search',
+              query: { fields: 'ID', $$LIMIT: 1, $$FIRST: 0 }
+            }, { ...config, host })
+            const data = (await apiRequest(request, validateToken(headers.authorization.replace(/^Bearer /i, '')),
+              fetch, Math.min(config.timeout, 5000), requestId)).data
+            if (!Array.isArray(data) || data.some(item => !object(item) || typeof item.ID !== 'string' || !item.ID)) {
+              throw new ProxyError(502, 'WORKFRONT_RESPONSE_INVALID', 'Workfront returned an invalid project-query result.')
+            }
+          }
+        })
+        logger.info(JSON.stringify({
+          requestId, operation: 'diagnoseSignIn', adobeIdentity: data.adobeIdentity.status,
+          organizationAccess: data.organizationAccess.status, workfrontAccess: data.workfrontAccess.status
+        }))
+        result = response(200, { requestId, data }, headers.origin, config)
+      } else if (serviceMode(config) === 'multiTenant') {
+        const roleAware = ['getTenantSubscriptionStatus', 'getTenantSubscriptionHealth'].includes(input.operation)
+        const context = await resolveWorkfrontTenant(headers, config, dependencies, setupServices, roleAware)
+        if (input.operation === 'getTenantContext') {
+          result = response(200, { requestId, data: tenantDescriptor(context) }, headers.origin, config)
+        } else if (roleAware) {
+          const isAdmin = setupServices.session?.isAdmin
+          if (typeof isAdmin !== 'boolean') {
+            throw new ProxyError(502, 'WORKFRONT_SETUP_RESPONSE_INVALID', 'Workfront did not return an authoritative authenticated session role.')
+          }
+          if (input.operation === 'getTenantSubscriptionHealth' && !isAdmin) {
+            throw new ProxyError(403, 'WORKFRONT_ADMIN_REQUIRED', 'A Workfront system administrator is required to read subscription health.')
+          }
+          if (input.operation === 'getTenantSubscriptionStatus') {
+            const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ??
+              await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
+            const store = dependencies.subscriptionStore ??
+              new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
+            let health
+            if (isAdmin) {
+              try {
+                health = await provisionSubscriptions(config, context.connection, setupServices.session.sessionID, {
+                  store, fetch, minCheckIntervalMs: 60000
+                }, 'check')
+              } catch (error) {
+                if (!(error instanceof ProxyError) ||
+                    !['TENANT_SUBSCRIPTIONS_BUSY', 'TENANT_REGISTRY_BUSY'].includes(error.code)) throw error
+              }
+            }
+            health ??= await subscriptionHealth(config, context, { subscriptionStore: store })
+            const data = {
+              tenantId: context.tenantId, connectionId: context.connectionId,
+              imsOrgId: context.organizationId, workfrontHost: context.host,
+              isAdmin, submissionAllowed: health.submissionAllowed,
+              ...(isAdmin && healthNeedsAttention(health) ? { health } : {})
+            }
+            result = response(200, { requestId, data }, headers.origin, config)
+          } else {
+            const data = await subscriptionHealth(config, context, dependencies)
+            result = response(200, { requestId, data }, headers.origin, config)
+          }
+        } else if (input.operation === 'getTenantDeletionEvidence') {
+          const data = await require('../database/routing').withSelectedStore(config, context, dependencies, store =>
+            store ? require('../database/events').deletionEvidence(store.repository, context, input.receipts)
+              : require('../workfront-deletions/processing').tenantDeletionEvidence(config, context, input.receipts, dependencies))
+          result = response(200, { requestId, data }, headers.origin, config)
+        } else if (input.operation === 'getTenantSubmissionContext') {
+          const readiness = await require('../tenant-readiness').tenantReadiness(config, context, dependencies)
+          const limits = require('./uploads').settings(config)
+          result = response(200, { requestId, data: {
+            ...tenantDescriptor(context), submission: {
+              allowed: true, policy: readiness.policy, registrationCheckedAt: readiness.registrationCheckedAt
+            }, upload: { maxBytes: limits.maxBytes, contentTypes: limits.contentTypes }
+          } }, headers.origin, config)
+        } else if (require('./versioning').OPERATIONS.includes(input.operation) && require('../tenant-readiness').enabled(config)) {
+          if (!dependencies.tenantUploads) await require('../database/routing').submissionReadiness(config, context, dependencies)
+          const token = tenantToken(headers)
+          const tenantConfig = { ...config, host: context.host, imsOrg: context.organizationId }
+          const versionResult = await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch }, async uploads => {
+            const service = require('./tenant-versioning').createTenantVersioningService(config, context, {
+              fetch, token, uploads,
+              rest: async (method, path, query, body, timeout = config.timeout) => {
+                const request = validateInput({ operation: 'apiRequest', tokenType: 'Bearer', method, path, query,
+                  ...(body ? { body } : {}) }, tenantConfig, true)
+                return (await apiRequest(request, token, fetch, timeout, requestId)).data
+              }
+            })
+            return service.handle(input)
+          })
+          result = response(200, { requestId, data: {
+            tenantId: context.tenantId, connectionId: context.connectionId,
+            imsOrgId: context.organizationId, workfrontHost: context.host, result: versionResult
+          } }, headers.origin, config)
+        } else if ([...UPLOAD_OPERATIONS, 'attachTenantDocument'].includes(input.operation)) {
+          if (!dependencies.tenantUploads && !['getUploadStatus', 'deleteUpload'].includes(input.operation)) {
+            await require('../database/routing').submissionReadiness(config, context, dependencies)
+          }
+          if (!['getUploadStatus', 'deleteUpload'].includes(input.operation) && !require('../tenant-readiness').enabled(config)) {
+            assertTenantOperation(input, 'workfront')
+          }
+          result = await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch }, async service => {
+            if (input.operation === 'attachTenantDocument') {
+              const attached = await service.attachDocument({ uploadId: input.uploadId, projectId: input.projectId }, tenantToken(headers))
+              return response(200, { requestId, data: {
+                ID: attached.documentId, currentVersionID: attached.documentVersionId
+              } }, headers.origin, config)
+            } else {
+              const upload = await service.handle(input, context.owner,
+                input.operation === 'finishUpload' ? tenantToken(headers) : undefined)
+              return response(upload.statusCode, { requestId, data: upload.data }, headers.origin, config)
+            }
+          })
+        } else {
+          const tenantConfig = { ...config, host: context.host, imsOrg: context.organizationId }
+          input = validateInput(parseBody(params.__ow_body), tenantConfig)
+          assertTenantOperation(input, 'workfront')
+          result = response(200, await apiRequest(input, tenantToken(headers), fetch, tenantConfig.timeout, requestId), headers.origin, config)
+        }
       } else {
         await validateIMS(headers)
         if (require('./versioning').OPERATIONS.includes(input.operation)) {
@@ -268,7 +516,7 @@ function createAction (config, dependencies = {}) {
         code: failure.code, message: failure.message, retryable: failure.retryable,
         reconciliationRequired: failure.reconciliationRequired
       } }
-      for (const key of ['upstreamStatus', 'retryAfterSeconds', 'jobId']) {
+      for (const key of ['upstreamStatus', 'retryAfterSeconds', 'jobId', 'setupStage', 'subscriptionChecks']) {
         if (failure[key] !== undefined) body.error[key] = failure[key]
       }
       result = response(failure.status, body, headers.origin, config)
@@ -288,11 +536,18 @@ function createAction (config, dependencies = {}) {
     }
     logger.info(JSON.stringify({
       requestId, operation: input?.operation ?? 'invalid', durationMs: Date.now() - started,
-      status: result.statusCode, code: result.body.error?.code
+      status: result.statusCode, code: result.body.error?.code, upstreamStatus: result.body.error?.upstreamStatus,
+      setupStage: result.body.error?.setupStage, subscriptionChecks: result.body.error?.subscriptionChecks
     }))
     return result
   }
 }
 
-exports.main = params => createAction(require('./config.json'))(params)
+exports.main = params => {
+  const config = require('./config.json')
+  const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config)
+  return createAction(config, { databaseSession })(clean)
+}
 exports.createAction = createAction
+exports.createIdentityServices = createIdentityServices
+exports.apiRequest = apiRequest

@@ -10,12 +10,14 @@ plans/
 .aws.tmp.creds.json
 .wskdebug.props.tmp
 .aio
+.aio.*
 .env
 .env.*
 !.env.example
 console.json
 workspace-config.json
 expressuraproxy-*-Stage.json
+expressuraproxy-*-MultitenantStage.json
 expressuraproxy-*-Production.json
 .DS_Store
 actions/approval-proxy/config.json
@@ -23,3 +25,7 @@ actions/workfront-proxy/config.json
 actions/oauth-code-exchange/config.json
 actions/oauth-session/config.json
 actions/workfront-deletions/config.json
+actions/publisher-admin/config.json
+actions/database/config.json
+src/dx-excshell-1/web-src/src/config.json
+.parcel-cache/

@@ -1,9 +1,12 @@
-const { randomBytes, createHash, createCipheriv, createDecipheriv } = require('node:crypto')
-const { ProxyError } = require('../approval-proxy/validation')
+const { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv } = require('node:crypto')
+const { ProxyError, serviceMode } = require('../approval-proxy/validation')
 const { readBody } = require('../approval-proxy/transport')
 const { verifiedOwner } = require('../workfront-proxy/identity')
 const { validateInvocation } = require('../approval-proxy/authentication')
-const { SessionStore, unavailable } = require('./storage')
+const { SessionStore, TenantSessionStore, unavailable } = require('./storage')
+const { findTenantConnection, tenantDescriptor } = require('../tenancy')
+const { connectionIsValid, WORKFRONT_HOST } = require('../tenant-registry')
+const { verifyWorkfrontIdentity, assertRegisteredBinding } = require('../workfront-proxy/tenant-setup')
 
 const SCOPES = ['additional_info.roles', 'offline_access', 'additional_info.projectedProductContext', 'profile', 'openid']
 const IMS_PLATFORM_SCOPES = new Set(['AdobeID'])
@@ -28,6 +31,10 @@ function secrets (params) {
 }
 
 function aad (id, record) {
+  if (record.version === 2) {
+    return Buffer.from(JSON.stringify(['oauth-session', 2, id, record.state, record.expiresAt,
+      record.binding, record.owner, record.tenant, record.keyId]))
+  }
   return Buffer.from(JSON.stringify([1, id, record.state, record.expiresAt, record.binding, record.owner]))
 }
 
@@ -80,6 +87,7 @@ function validateToken (token, previousScope) {
 }
 
 function createService (config, dependencies = {}) {
+  const multiTenant = serviceMode(config) === 'multiTenant'
   const fetch = dependencies.fetch ?? globalThis.fetch
   const now = dependencies.now ?? Date.now
   const ownerOf = dependencies.verifiedOwner ?? (headers => verifiedOwner(headers, config, fetch))
@@ -87,7 +95,8 @@ function createService (config, dependencies = {}) {
   let initialized
   async function storage () {
     initialized ??= dependencies.store ? Promise.resolve(dependencies.store)
-      : require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } }).then(files => new SessionStore(files, fetch))
+      : require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } }).then(files =>
+        multiTenant ? new TenantSessionStore(config, files, fetch) : new SessionStore(files, fetch))
     return initialized
   }
   async function tokenRequest (fields, credentials, previousScope) {
@@ -113,60 +122,108 @@ function createService (config, dependencies = {}) {
       throw error(503, 'OAUTH_OUTCOME_UNKNOWN', 'The token operation could not be confirmed. Start a new sign-in; never retry the code or refresh token.')
     }
   }
-  function binding (owner, origin) {
+  function binding (owner, origin, tenant) {
+    if (multiTenant) return hash(JSON.stringify([2, config.ownerNamespace, config.clientId, owner, origin, tenant]))
     return hash(JSON.stringify([owner, config.imsOrg, origin, config.host, config.clientId]))
   }
-  async function verifyTokenOwner (token, owner) {
+  async function currentTenant (tenant) {
+    const connection = await findTenantConnection(tenant.organizationId, config, dependencies)
+    assertRegisteredBinding(connection, tenant)
+    if (connection.tenantId !== tenant.tenantId || connection.connectionId !== tenant.connectionId) {
+      throw error(403, 'SESSION_BINDING_MISMATCH', 'The saved Workfront connection was replaced. Start a new sign-in.')
+    }
+  }
+  async function verifyTokenOwner (token, owner, host, expectedTenant) {
+    if (multiTenant) {
+      const headers = { authorization: `Bearer ${token.accessToken}` }
+      const services = dependencies.identityServices?.(headers) ??
+        require('../workfront-proxy').createIdentityServices(headers, {
+          ...config, tenantIdentity: { clientIds: [config.clientId] }
+        }, fetch, randomUUID())
+      const verified = await verifyWorkfrontIdentity(headers, host, config, services)
+      const connection = await findTenantConnection(verified.organizationId, config, dependencies)
+      assertRegisteredBinding(connection, verified)
+      const tenant = {
+        tenantId: connection.tenantId, connectionId: connection.connectionId,
+        organizationId: verified.organizationId, customerId: verified.customerId, host
+      }
+      const actualOwner = hash(JSON.stringify([2, config.ownerNamespace, tenant, verified.subject]))
+      if (owner !== undefined && actualOwner !== owner) {
+        throw error(403, 'SESSION_IDENTITY_MISMATCH', 'The saved user or Workfront connection no longer matches. Start a new sign-in.')
+      }
+      if (expectedTenant && JSON.stringify(tenant) !== JSON.stringify(expectedTenant)) {
+        throw error(403, 'SESSION_BINDING_MISMATCH', 'The saved Workfront connection no longer matches. Start a new sign-in.')
+      }
+      return { owner: actualOwner, tenant }
+    }
     const headers = { authorization: `Bearer ${token.accessToken}`, 'x-gw-ims-org-id': config.imsOrg }
     await authenticate(headers)
     const verified = await ownerOf(headers)
     if (owner !== undefined && verified !== owner) {
       throw error(403, 'SESSION_IDENTITY_MISMATCH', 'Adobe returned a different user identity. Start a new sign-in.')
     }
-    return verified
+    return { owner: verified }
   }
   function result (sessionId, record, token) {
     const remaining = Math.floor((Math.min(record.expiresAt, token.accessExpiresAt) - now()) / 1000)
     if (remaining <= 0) throw invalidSession()
     return { sessionId, sessionExpiresAt: record.expiresAt,
-      access_token: token.accessToken, token_type: 'Bearer', expires_in: remaining }
+      access_token: token.accessToken, token_type: 'Bearer', expires_in: remaining,
+      ...(multiTenant ? { connection: {
+        serviceMode: 'multiTenant', registered: true, ...tenantDescriptor(record.tenant)
+      } } : {}) }
   }
+  const metadata = record => multiTenant ? { version: 2, tenant: record.tenant, keyId: record.keyId } : {}
   function tombstone (record) {
-    return { state: 'revoked', expiresAt: record.expiresAt, binding: record.binding, owner: record.owner }
+    return { ...metadata(record), state: 'revoked', expiresAt: record.expiresAt, binding: record.binding, owner: record.owner }
   }
   return {
     async execute (input, headers, credentials) {
+      const tenantOperation = input.operation.endsWith('Tenant')
+      if (multiTenant !== tenantOperation) throw error(503, 'TENANT_SESSION_UNAVAILABLE', 'Legacy sessions and tenant sessions are separate.')
+      if (multiTenant && (typeof input.host !== 'string' || !WORKFRONT_HOST.test(input.host))) {
+        throw error(400, 'INVALID_INPUT', 'A canonical registered Workfront hostname is required.')
+      }
+      const operation = tenantOperation ? input.operation.slice(0, -6) : input.operation
       const store = await storage()
-      if (input.operation === 'exchange') {
+      if (operation === 'exchange') {
         const token = await tokenRequest({
           grant_type: 'authorization_code', code: input.code, code_verifier: input.codeVerifier,
           redirect_uri: input.redirectUri, scope: SCOPES.join(',')
         }, credentials)
-        const owner = await verifyTokenOwner(token)
-        const bound = binding(owner, headers.origin)
+        const { owner, tenant } = await verifyTokenOwner(token, undefined, input.host)
+        const bound = binding(owner, headers.origin, tenant)
         const sessionId = randomBytes(32).toString('base64url')
         const id = hash(sessionId)
         const timestamp = now()
-        const record = { state: 'active', expiresAt: timestamp + MAX_AGE, binding: bound, owner }
+        const record = { state: 'active', expiresAt: timestamp + MAX_AGE, binding: bound, owner,
+          ...(multiTenant ? { version: 2, tenant, keyId: hash(credentials.key).slice(0, 16) } : {}) }
+        if (multiTenant) await currentTenant(tenant)
         if (!await store.put(id, seal(id, record, token, credentials.key), null)) throw unavailable()
+        if (multiTenant) await currentTenant(tenant)
         return result(sessionId, record, token)
       }
       const id = hash(input.sessionId)
       for (let attempt = 0; attempt < 4; attempt++) {
         const current = await store.get(id)
         if (!current) {
-          if (input.operation === 'disconnect') return { disconnected: true }
+          if (operation === 'disconnect') return { disconnected: true }
           throw invalidSession()
         }
         const { data: record, etag } = current
-        const bound = binding(record.owner, headers.origin)
+        if (multiTenant ? record.version !== 2 || !connectionIsValid(record.tenant, record.tenant?.organizationId)
+          : record.version !== undefined) throw invalidSession()
+        if (multiTenant && input.host !== record.tenant.host) {
+          throw error(403, 'SESSION_BINDING_MISMATCH', 'The saved session belongs to another Workfront instance.')
+        }
+        const bound = binding(record.owner, headers.origin, record.tenant)
         if (record.binding !== bound) throw error(403, 'SESSION_BINDING_MISMATCH', 'The session belongs to another Adobe user, organization, host or origin.')
         if (record.expiresAt <= now()) {
           await store.remove(id, etag)
-          if (input.operation === 'disconnect') return { disconnected: true }
+          if (operation === 'disconnect') return { disconnected: true }
           throw invalidSession()
         }
-        if (input.operation === 'disconnect') {
+        if (operation === 'disconnect') {
           if (record.state === 'revoked' || await store.put(id, tombstone(record), etag)) return { disconnected: true }
           continue
         }
@@ -177,33 +234,41 @@ function createService (config, dependencies = {}) {
           throw invalidSession()
         }
         const token = open(id, record, credentials.key)
-        if (token.accessExpiresAt > now() + 60000) return result(input.sessionId, record, token)
+        if (token.accessExpiresAt > now() + 60000) {
+          if (multiTenant) await verifyTokenOwner(token, record.owner, input.host, record.tenant)
+          if (multiTenant) await currentTenant(record.tenant)
+          return result(input.sessionId, record, token)
+        }
+        if (multiTenant) await currentTenant(record.tenant)
         // Remove persisted tokens before any rotating grant is sent. Never reclaim a refresh marker.
         const marker = {
-          state: 'refreshing', expiresAt: record.expiresAt, binding: bound, owner: record.owner,
+          ...metadata(record), state: 'refreshing', expiresAt: record.expiresAt, binding: bound, owner: record.owner,
           refreshDeadline: now() + 30000
         }
         const locked = await store.put(id, marker, etag)
         if (!locked) continue
         let fresh
         try {
+          if (multiTenant) await currentTenant(record.tenant)
           fresh = await tokenRequest({ grant_type: 'refresh_token', refresh_token: token.refreshToken,
             scope: SCOPES.join(',') }, credentials, token.scope)
-          await verifyTokenOwner(fresh, record.owner)
+          await verifyTokenOwner(fresh, record.owner, input.host, record.tenant)
           if (record.expiresAt <= now()) throw invalidSession()
         } catch (failure) {
           // A failed/uncertain grant is terminal, even if this conditional cleanup itself fails.
           try { await store.put(id, tombstone(record), locked.etag) } catch {}
           throw failure
         }
-        const active = { state: 'active', expiresAt: record.expiresAt, binding: bound, owner: record.owner }
+        const active = { ...metadata(record), state: 'active', expiresAt: record.expiresAt, binding: bound, owner: record.owner }
         let committed
         try {
+          if (multiTenant) await currentTenant(record.tenant)
           committed = await store.put(id, seal(id, active, fresh, credentials.key), locked.etag)
         } catch {
           throw error(503, 'SESSION_COMMIT_FAILED', 'The rotated token could not be durably confirmed. Start a new sign-in; do not retry the refresh.')
         }
         if (!committed) throw invalidSession()
+        if (multiTenant) await currentTenant(record.tenant)
         return result(input.sessionId, active, fresh)
       }
       throw busy()

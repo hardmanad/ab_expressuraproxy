@@ -23,7 +23,7 @@ function validateLookup (input) {
   return input
 }
 
-function parseEvents (encoded, config, now = Date.now()) {
+function parseEvents (encoded, config, now = Date.now(), subscription) {
   if (typeof encoded !== 'string' || encoded.length > Math.ceil(1024 * 1024 / 3) * 4) {
     throw new ProxyError(400, 'INVALID_EVENT', 'A raw base64-encoded JSON event body of at most 1 MiB is required.')
   }
@@ -49,6 +49,8 @@ function parseEvents (encoded, config, now = Date.now()) {
         (state.customerID != null && (typeof state.customerID !== 'string' ||
           state.customerID.toLowerCase() !== event.customerId.toLowerCase())) ||
         typeof event.subscriptionId !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(event.subscriptionId) ||
+        (subscription && (!(subscription.subscriptionIds ?? [subscription.subscriptionId]).includes(event.subscriptionId) || state.objCode !== subscription.type ||
+          event.eventVersion !== 'v2' || event.subscriptionVersion !== 'v2')) ||
         (event.eventVersion !== undefined && event.eventVersion !== 'v2') ||
         (event.subscriptionVersion !== undefined && event.subscriptionVersion !== 'v2') ||
         (event.newState != null && (typeof event.newState !== 'object' || Array.isArray(event.newState) || Object.keys(event.newState).length !== 0)) ||

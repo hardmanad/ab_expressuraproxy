@@ -280,7 +280,7 @@ test('normalizes Workfront 204, count/report/single objects and preserves data t
 })
 
 test('HTTP and HTTP-200 business errors are sanitized, retain CORS, and never fall back or retry', async () => {
-  for (const [status, code] of [[401, 'WORKFRONT_TOKEN_INVALID'], [403, 'WORKFRONT_PERMISSION_DENIED'], [404, 'WORKFRONT_NOT_FOUND'], [429, 'WORKFRONT_RATE_LIMITED']]) {
+  for (const [status, code] of [[401, 'WORKFRONT_TOKEN_INVALID'], [403, 'WORKFRONT_PERMISSION_DENIED'], [404, 'WORKFRONT_NOT_FOUND'], [422, 'WORKFRONT_INVALID_REQUEST'], [429, 'WORKFRONT_RATE_LIMITED']]) {
     const h = harness([json({ error: { message: 'wf-sensitive-token secret details' } }, status, { 'Retry-After': '60', 'Set-Cookie': 'secret-cookie' })])
     const result = await h.action(params())
     assert.equal(result.statusCode, status)

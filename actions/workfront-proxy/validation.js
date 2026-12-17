@@ -1,6 +1,7 @@
-const { ProxyError, MAX_REQUEST_BYTES } = require('../approval-proxy/validation')
+const { ProxyError, MAX_REQUEST_BYTES, serviceMode } = require('../approval-proxy/validation')
 
 const MAX_URI_BYTES = 8892
+const ESM_API_VERSION = '22.0'
 const UPLOAD_OPERATIONS = ['prepareUpload', 'refreshUpload', 'finishUpload', 'getUploadStatus', 'deleteUpload']
 const BLOCKED_PARAMETERS = new Set([
   'apikey', 'sessionid', 'username', 'password', 'cookie', 'authorization',
@@ -23,6 +24,7 @@ function validateIdentityConfig (config) {
 }
 
 function validateConfig (config) {
+  serviceMode(config)
   validateIdentityConfig(config)
   if (!config || typeof config.host !== 'string' || config.host.length > 253 ||
       !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/i.test(config.host) ||
@@ -140,6 +142,73 @@ function parameters (value, label) {
 }
 
 function validateInput (input, config, internal = false) {
+  if (['getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(input.operation)) {
+    if (serviceMode(config) !== 'multiTenant') throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'Organization deletion requires multiTenant mode.')
+    const fields = ['operation', 'host', ...(input.operation === 'startTenantDeletion'
+      ? ['imsOrgId', 'tenantId', 'connectionId', 'revision', 'idempotencyKey', 'confirmedHost', 'consent']
+      : input.operation === 'continueTenantDeletion' ? ['imsOrgId', 'tenantId', 'connectionId', 'jobId', 'revision'] : [])]
+    if (Object.keys(input).length !== fields.length || Object.keys(input).some(key => !fields.includes(key)) ||
+        typeof input.host !== 'string' || !require('../tenant-registry').WORKFRONT_HOST.test(input.host) ||
+        (input.operation !== 'getTenantDeletionContext' &&
+          (typeof input.imsOrgId !== 'string' || !require('../tenant-registry').ORGANIZATION.test(input.imsOrgId) ||
+            ['tenantId', 'connectionId'].some(key => typeof input[key] !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(input[key])) ||
+            typeof input.revision !== 'string' || !/^[a-f0-9]{64}$/.test(input.revision))) ||
+        (input.operation === 'startTenantDeletion' && (input.consent !== true || input.confirmedHost !== input.host ||
+          typeof input.idempotencyKey !== 'string' || !require('./storage').UUID.test(input.idempotencyKey))) ||
+        (input.operation === 'continueTenantDeletion' && (typeof input.jobId !== 'string' || !require('./storage').UUID.test(input.jobId)))) {
+      invalid('Organization deletion requires only the exact documented host, immutable selection, revision and explicit confirmation fields.')
+    }
+    return input
+  }
+  if (['checkTenantSubscriptionHealth', 'repairTenantSubscriptions'].includes(input.operation)) {
+    if (serviceMode(config) !== 'multiTenant') throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'Tenant subscription health requires multiTenant mode.')
+    if (Object.keys(input).some(key => !['operation', 'host', 'tenantId', 'connectionId'].includes(key)) ||
+        !require('../tenant-registry').WORKFRONT_HOST.test(input.host ?? '') ||
+        ['tenantId', 'connectionId'].some(key => typeof input[key] !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(input[key]))) {
+      invalid('Administrator health checks and repair require only a canonical host and exact tenantId and connectionId.')
+    }
+    return input
+  }
+  if (['listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenant', 'provisionTenantSubscriptions'].includes(input.operation)) {
+    if (serviceMode(config) !== 'multiTenant') {
+      throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'This deployment still uses singleTenant. The publisher must deploy the experimental multiTenant profile before organization setup checks.')
+    }
+    const needsHost = input.operation !== 'listTenantOrganizations'
+    const allowed = needsHost ? ['operation', 'host'] : ['operation']
+    if (Object.keys(input).some(key => !allowed.includes(key))) invalid('Tenant setup checks do not accept identities, credentials, customer IDs or control-plane overrides.')
+    if (needsHost &&
+        (typeof input.host !== 'string' || !require('../tenant-registry').WORKFRONT_HOST.test(input.host))) {
+      invalid('Enter only a canonical hostname such as company.my.workfront.adobe.com or company.my.workfront.com, without a URL, port or path.')
+    }
+    return input
+  }
+  if (input.operation === 'diagnoseSignIn') {
+    if (Object.keys(input).some(key => key !== 'operation')) invalid('Sign-in diagnostics accept only the operation field, not destinations or credentials.')
+    return input
+  }
+  if (['getTenantContext', 'getTenantSubmissionContext', 'getTenantSubscriptionHealth', 'getTenantSubscriptionStatus'].includes(input.operation) && serviceMode(config) === 'multiTenant') {
+    if (Object.keys(input).some(key => key !== 'operation')) invalid('Tenant discovery accepts only the operation field.')
+    return input
+  }
+  if (input.operation === 'getTenantDeletionEvidence' && serviceMode(config) === 'multiTenant') {
+    if (Object.keys(input).some(key => !['operation', 'receipts'].includes(key)) ||
+        !Array.isArray(input.receipts) || !input.receipts.length || input.receipts.length > 20 ||
+        input.receipts.some(item => !object(item) ||
+          Object.keys(item).length !== 3 ||
+          Object.keys(item).some(key => !['submissionId', 'documentId', 'documentVersionId'].includes(key)) ||
+          !require('./storage').UUID.test(item.submissionId ?? '') ||
+          !/^[a-fA-F0-9]{32}$/.test(item.documentId ?? '') || !/^[a-fA-F0-9]{32}$/.test(item.documentVersionId ?? ''))) {
+      invalid('Deletion evidence requires 1 to 20 exact submission UUID and document/version ID triples.')
+    }
+    return input
+  }
+  if (input.operation === 'attachTenantDocument' && serviceMode(config) === 'multiTenant') {
+    if (Object.keys(input).some(key => !['operation', 'uploadId', 'projectId'].includes(key)) ||
+        !require('./storage').UUID.test(input.uploadId ?? '') || !/^[a-fA-F0-9]{32}$/.test(input.projectId ?? '')) {
+      invalid('Attachment requires only the tenant upload UUID and Workfront project ID.')
+    }
+    return input
+  }
   if (input.operation === 'searchEsmProjects') {
     if (Object.keys(input).some(key => !['operation', 'tokenType', 'query'].includes(key))) {
       invalid('The project search contains unsupported control-plane fields.')
@@ -153,9 +222,13 @@ function validateInput (input, config, internal = false) {
         name: input.query.trim(), name_Mod: 'cicontains', name_Sort: 'asc',
         esmID_Mod: 'notnull', fields: 'ID,name', $$LIMIT: 20, $$FIRST: 0
       }
-    }, { ...config, version: '22.0' })
+    }, { ...config, version: ESM_API_VERSION })
   }
-  if (require('./versioning').OPERATIONS.includes(input.operation)) return require('./versioning').validate(input)
+  if (require('./versioning').OPERATIONS.includes(input.operation)) {
+    return serviceMode(config) === 'multiTenant' && require('../tenant-readiness').enabled(config)
+      ? require('./tenant-versioning').validateTenantInput(input)
+      : require('./versioning').validate(input)
+  }
   if (input.operation === 'getDeletionStatus') return require('../workfront-deletions/validation').validateLookup(input)
   if (UPLOAD_OPERATIONS.includes(input.operation)) {
     const allowed = {
@@ -218,4 +291,4 @@ function validateToken (token) {
   return token
 }
 
-module.exports = { ProxyError, UPLOAD_OPERATIONS, validateConfig, validateIdentityConfig, parseBody, validateInput, validateToken }
+module.exports = { ProxyError, UPLOAD_OPERATIONS, ESM_API_VERSION, validateConfig, validateIdentityConfig, parseBody, validateInput, validateToken }

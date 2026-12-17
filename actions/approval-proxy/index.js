@@ -2,9 +2,11 @@ const { randomUUID } = require('node:crypto')
 const createLogger = require('@adobe/aio-lib-core-logging')
 const { validateInvocation } = require('./authentication')
 const { readBody } = require('./transport')
+const { tenantToken, assertTenantOperation } = require('../tenancy')
+const { resolveWorkfrontTenant } = require('../workfront-proxy/tenant-setup')
 const {
   ProxyError, MAX_REQUEST_BYTES,
-  validateConfig, allowedOrigin, validateInput, validateStage, validateTrigger, identifier
+  validateConfig, allowedOrigin, validateInput, validateStage, validateTrigger, identifier, serviceMode
 } = require('./validation')
 
 const ALLOWED_HEADERS = ['content-type', 'authorization', 'x-gw-ims-org-id', 'x-workfront-access-token']
@@ -299,6 +301,10 @@ function createAction (config, dependencies = {}) {
     let writeAttempted = false
     let writeAccepted = false
     let result
+    let host = config.host
+    let tracking
+    let trackingClaimed = false
+    let trackingFinalized = false
     try {
       input = checkRequest(params, config)
       if (!input) {
@@ -306,7 +312,27 @@ function createAction (config, dependencies = {}) {
         logResult(logger, input, requestId, started, result)
         return result
       }
-      await validateIMS(headersOf(params))
+      if (serviceMode(config) === 'multiTenant') {
+        const headers = headersOf(params)
+        tenantToken(headers)
+        const identity = require('../workfront-proxy').createIdentityServices(headers, config, fetch, requestId)
+        const context = await resolveWorkfrontTenant(headers, config, dependencies, identity)
+        if (input.operation === 'createApproval' && require('../tenant-readiness').enabled(config)) {
+          if (!dependencies.tenantUploads) {
+            await require('../database/routing').submissionReadiness(config, context, dependencies)
+            return await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch },
+              uploads => createAction(config, { ...dependencies, tenantUploads: uploads })(params))
+          }
+          tracking = dependencies.tenantUploads ??
+            require('../workfront-proxy/tenant-uploads').createTenantUploadService(config, context, { ...dependencies, fetch })
+          await tracking.authorize()
+        } else {
+          assertTenantOperation(input, 'approval')
+        }
+        host = context.host
+      } else {
+        await validateIMS(headersOf(params))
+      }
       const token = headersOf(params)['x-workfront-access-token']
       async function request (route, method = 'GET', body) {
         const controller = new AbortController()
@@ -314,7 +340,7 @@ function createAction (config, dependencies = {}) {
         try {
           const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json', 'x-request-id': requestId }
           if (body !== undefined) headers['Content-Type'] = 'application/json'
-          const res = await fetch(new URL(`https://${config.host}/unified-approvals-connector/api/v1${route}`), {
+          const res = await fetch(new URL(`https://${host}/unified-approvals-connector/api/v1${route}`), {
             method, headers, redirect: 'manual', credentials: 'omit', signal: controller.signal,
             ...(body === undefined ? {} : { body: JSON.stringify(body) })
           })
@@ -397,6 +423,10 @@ function createAction (config, dependencies = {}) {
         if (input.paths.some(path => path.stages.some(stage => stage.participants.some(participant => participant.participantType === 'TEAMOB')))) {
           throw new ProxyError(400, 'TEAM_NOT_ALLOWED_ON_ESM', 'Expand teams into individual USER participants for ESM assets.')
         }
+        if (tracking) {
+          await tracking.claimApproval(input)
+          trackingClaimed = true
+        }
         writeAttempted = true
         const written = await request(`/approvals/DOCV/${encodeURIComponent(input.documentVersionId)}/stages`, 'POST',
           { templateId: input.templateId, paths: input.paths })
@@ -416,12 +446,25 @@ function createAction (config, dependencies = {}) {
         for (const key of ['isEsmAsset', 'frameSyncStatus']) {
           if (Object.hasOwn(confirmed, key)) data[key] = confirmed[key]
         }
+        if (tracking) {
+          trackingFinalized = true
+          await tracking.recordApproval(input, { phase: 'confirmed', approvalGuid: data.approvalGuid, status: data.status })
+        }
         statusCode = 201
       }
       result = response(statusCode, { requestId, data }, origin, config)
     } catch (error) {
       let failure = normalizeError(error, logger, requestId)
       if (writeAccepted) failure = outcomeUnknown(failure.upstreamStatus, input.submissionId)
+      if (trackingClaimed && !trackingFinalized) {
+        try {
+          await tracking.recordApproval(input, {
+            phase: failure.reconciliationRequired || writeAccepted ? 'unknown' : 'rejected'
+          })
+        } catch {
+          failure = outcomeUnknown(failure.upstreamStatus, input.submissionId)
+        }
+      }
       if (writeAttempted && failure.code === 'APPROVAL_OUTCOME_UNKNOWN') failure.submissionId = input.submissionId
       if (input?.operation === 'createApproval' && !writeAttempted &&
           ['UPSTREAM_TIMEOUT', 'UPSTREAM_UNAVAILABLE', 'UPSTREAM_RESPONSE_INVALID'].includes(failure.code)) {
@@ -434,5 +477,9 @@ function createAction (config, dependencies = {}) {
   }
 }
 
-exports.main = params => createAction(require('./config.json'))(params)
+exports.main = params => {
+  const config = require('./config.json')
+  const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config)
+  return createAction(config, { databaseSession })(clean)
+}
 exports.createAction = createAction

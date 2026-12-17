@@ -2,14 +2,15 @@
 
 ## What this is for
 
-This is the headless Adobe App Builder backend for an Adobe Express add-on
+This is the Adobe App Builder backend for an Adobe Express add-on
 that connects signed-in users to Adobe Workfront. It bridges browser CORS
 restrictions, supports user authentication and persistent sessions, stages
 exported files privately, and lets the separate frontend coordinate Workfront
 documents, versions and approval workflows.
 
-There is no frontend in this repository. An Express add-on must call these
-actions and implement its own UI, sign-in and submission flow. Workfront access
+The Express add-on remains a separate frontend and implements its own sign-in
+and submission flow. This repository also contains the initial publisher-only
+Experience Cloud Shell administration app, described below. Workfront access
 still depends on the signed-in user's permissions.
 
 The application exposes five web actions:
@@ -38,6 +39,1404 @@ describes creation and response schemas, but its gateway
 `https://workfront.adobe.io/workfront-approvals` requires technical-account
 authentication. This action never switches to that gateway or introduces
 technical-account Workfront authentication.
+
+## Publisher customer administration: access and read-only listing
+
+The `dx/excshell/1` extension adds a separate publisher UI and
+`publisher-admin/api` Runtime action without moving or renaming existing
+`expressuraproxy` actions. The plain JavaScript UI uses `@adobe/exc-app` 1.6.7,
+waits for shell readiness, and rechecks access on shell configuration changes.
+It is not a standalone sign-in screen and has no publisher password.
+The extension uses App Builder's supported `build-static` hook with a locked
+project-local Vite build. The installed CLI's global Parcel dependency fails with
+`Undefined dialect json specified`; the hook avoids modifying shared CLI files.
+It preserves App Builder's output directory and unrelated injected action URLs,
+uses relative asset paths, disables dotenv loading and emits no browser source
+maps. The publisher API URL is generated from the currently configured Runtime
+namespace using `https://<namespace>.adobeioruntime.net/api/v1/web/publisher-admin/api`.
+This documented direct Runtime transport avoids an additional static-site CDN
+hop that returned an HTML CloudFront 503 during live shell testing. It does not
+bypass the action's Adobe validator or app permission checks, and it does not
+silently retry against another endpoint. Browser preflight, authorized access,
+self-identity lookup and denial of a different user were verified inside the
+deployed shell. The new customer-listing capability still requires deployment
+and live storage verification.
+The exact allowed UI origin remains the static-site origin, not the Runtime host
+or the Experience Cloud parent.
+
+### Strict publisher access
+
+Adobe IMS login alone does not grant access. Every protected request also invokes
+the existing Adobe platform validator, resolves the same token's subject through
+Adobe's documented IMS UserInfo endpoint, and requires both the configured
+publisher org and an exact server-owned subject/permission match. Caller-supplied
+profile, email, user ID, permissions and configuration are not authority.
+UserInfo failure, unknown users/orgs and incomplete configuration fail closed.
+The action also retains `require-adobe-auth: true`, without the conflicting
+`final` annotation. Its policy is bundled server-side, not supplied as editable
+Runtime default inputs or frontend configuration.
+
+Configure these independently from customer OAuth/org/origin settings:
+
+- `PUBLISHER_ADMIN_IMS_ORG_ID`: publisher organization allowed by the platform
+  validator, not a customer's organization.
+- `PUBLISHER_ADMIN_ENVIRONMENT`: deployment-owned display label, e.g. `Stage`.
+- `PUBLISHER_ADMIN_ALLOWED_ORIGINS`: comma-separated exact HTTPS iframe origins
+  for the hosted UI and any approved local development origin. No wildcards,
+  suffix rules, paths or inherited Express CORS policy.
+- `PUBLISHER_ADMIN_USERS`: JSON array of
+  `{ "subject": "<verified UserInfo sub>", "permissions": ["customers:read"] }`.
+  Obtain the exact subject from the authenticated identity helper described below,
+  not an email address, unverified JWT or shell profile assumption. Do not log
+  tokens or paste real identities into tracked files.
+
+The deployed secured Runtime sequence owns the HTTP CORS response headers. The
+action must not add another `Access-Control-Allow-Origin`: Runtime's `*` plus an
+application-supplied exact origin produces an invalid multi-value header and
+hides even valid `403` JSON errors from the browser. The UI uses bearer headers
+with `credentials: 'omit'`, which is compatible with Runtime's single wildcard
+header. The server independently checks the exact request origin against
+`PUBLISHER_ADMIN_ALLOWED_ORIGINS` before identity lookup or restricted data
+access; Runtime's CORS header does not grant application access. A disallowed
+origin still receives `403 ORIGIN_NOT_ALLOWED`, and all identity/permission gates
+remain enforced.
+
+For initial setup, configure the publisher org, environment and exact UI origin,
+and set `PUBLISHER_ADMIN_USERS='[]'` in the private environment file. Deploy only
+the extension with `aio app deploy --extension dx/excshell/1 --no-publish`, then
+open it through Experience Cloud. On the access-denied screen, select **Show my
+verified Adobe user ID**. This explicitly calls `GET /identity`: the platform
+validator and authenticated IMS UserInfo must succeed, and the selected org must
+match the configured publisher org. The response contains only that caller's
+verified `subject` and `orgId`, with no policy entries, customer data, profile,
+token or admin authorization. A supplied user ID cannot target another account.
+Copy the displayed identifier into the policy's `subject`, grant the desired
+permissions, and redeploy. An empty policy grants nobody administration access.
+Disabled/missing configuration still disables the identity helper too. Identity
+display is memory-only and is cleared by closing, reconnecting or org/token
+changes. No browser token extraction or password is required.
+
+`customers:offboard` may be assigned with `customers:read` to invoke the
+experimental suspension/job endpoint below. It grants no delete capability.
+At most 100 unique subjects and 20 exact origins are accepted. Missing all four
+settings keeps administration disabled without changing the existing backend.
+Partial or invalid settings fail the build rather than silently granting access.
+
+To grant/revoke access, edit the private deployment policy and rebuild/redeploy
+the admin action through the approved deployment workflow. The new policy is
+checked on every request after deployment; this is **not** immediate dynamic
+Admin Console membership management. There is no separate publisher session or
+cookie to revoke. IMS token expiry/revocation is checked by Adobe on subsequent
+requests. "Close administration" cancels access work and clears in-memory state;
+it does not sign out the entire Experience Cloud shell or revoke the Adobe token.
+Use Adobe's sign-out to end that session. Org/token changes cancel pending access
+and discard previous authorization; `401`, `403`, unavailable-service and shell
+failure states are explicit. Tokens are never rendered or persisted by this app.
+
+The action returns `Cache-Control: no-store`; the UI initially requests only
+`GET /access`, not registry metadata. After authorization, `GET /customers`
+returns a bounded, allowlisted page of canonical registry connections. Every page
+independently repeats the platform, verified-subject, organization and permission
+checks. The public HTML/JS contain no customer metadata or access policy.
+Authorization headers still need the platform's activation-retention review
+before production; `logs: 0` alone is not a retention guarantee.
+
+### Read-only customer listing
+
+The table now loads existing and new multi-tenant registry connections, including
+suspended connections and explicitly incomplete pending reservations. It shows
+the stored IMS org, Workfront customer ID and registered hostname, never inferred
+organization names. The organization-name column is omitted because the registry
+does not capture that value.
+The **Existing sessions** column counts stored, unexpired version-2 sign-ins
+for the exact organization/connection, including a refresh still in progress.
+Expired/revoked sessions and expired refresh markers are excluded. Multiple
+sessions for one user count separately: this is an approximate activity
+indicator, not unique authorized users, online presence or lifetime approvals.
+Each customer page performs one bounded private scan of at most 250 session
+records with an eight-second deadline. A `+` means a lower-bound partial count;
+`Unavailable` explicitly means the count could not be verified, never zero.
+The scan reads encrypted records without decrypting tokens, writes nothing and
+returns only counts/status. Sessions remain Files-backed after Database cutover.
+An active binding with a missing or mismatched customer claim is visibly degraded;
+corrupt metadata or a failed read produces an error, not a silently omitted row.
+The displayed active state is the registry lifecycle state, not a fresh provider
+health check. Rendering never calls customer Workfront APIs.
+
+The existing Files SDK lists at most 1,000 objects and does not expose a page
+marker. This read-only adapter uses the documented
+[Adobe TVM Azure credentials API](https://github.com/adobe/aio-lib-core-tvm#use)
+and [Azure ContainerClient pagination](https://learn.microsoft.com/en-us/javascript/api/@azure/storage-blob/containerclient)
+over the same private canonical organization prefix. It does not access SDK
+private fields, build a second index, backfill records, or change registration
+writes. Pre-existing records are included without migration. Explicit direct
+dependencies pin the already-used TVM 4.0.3 and Azure Blob SDK 12.34.0.
+
+`GET /customers` accepts `limit` (default 25, maximum 50) and an optional opaque
+`cursor`, and returns `{ requestId, data: { environment, customers, nextCursor } }`.
+Rows include immutable tenant/connection IDs and an opaque revision digest of
+canonical binding/state and claim ETags. Starting the experimental offboarding
+job requires that exact selected revision and separate offboarding permission.
+Unknown or invalid query inputs are rejected.
+Pages are ordered by canonical organization-key hash, not display name. The list
+is live, not a snapshot: concurrent registrations before an already-visited
+position require Refresh; disappearing/corrupt records explicitly fail the page.
+No exact total or point-in-time completeness is claimed under concurrent writes.
+
+The Azure marker and internal path details are encrypted/authenticated, never
+returned directly. The cursor key is derived in memory from the server-provided
+Runtime API credential using HKDF with environment/domain separation; no new
+operator secret is required and caller parameters cannot select the key. Cursors
+are bound to the registry environment and page size and expire 15 minutes after
+the traversal starts. Runtime credential rotation invalidates old cursors;
+Refresh starts again. Authorization is checked independently of cursor validity.
+No cursor, storage credential or record is written to browser storage or logs.
+
+The UI provides Next/Previous, Refresh and page-specific Retry. Loading, empty,
+failed and expired/denied states are distinct; an empty intermediate provider
+page with continuation is not described as an empty registry. Closing or changing
+org/token cancels requests and clears rendered customer data. Page failures clear
+old rows rather than presenting them as current. Operators assigned
+`customers:read` and `customers:offboard` can select one connection and disable
+its organization after explicit confirmation. Read-only operators cannot
+select or mutate connections; deletion is not offered.
+
+No additional environment settings are needed: listing uses the existing stable
+`WORKFRONT_OWNER_NAMESPACE` bundled server-side and Runtime-provided credentials.
+It lists multi-tenant connections registered through the add-on; legacy
+single-tenant configuration and read-only setup checks do not create table rows.
+
+### Publisher-controlled organization disabling and enabling
+
+`POST /customers/disable` requires verified publisher access, both
+`customers:read` and `customers:offboard`, JSON, and exactly
+`{ imsOrgId, tenantId, connectionId, revision }`. Use the selected row's current
+revision. Approved-origin/preflight rules and `no-store` responses apply.
+HTTP 200 returns the exact identifiers, `connectionStatus: suspended` and the
+new revision after confirming the durable canonical state. Missing/replaced
+bindings, stale revisions and competing canonical writes fail explicitly.
+
+The UI enables this independently through `capabilities.customerDisabling`;
+an older backend lacking this capability remains read-only. Select one
+organization, review its environment/customer/hostname and type the exact
+hostname before confirming. Navigation is blocked during the request; closing
+or changing shell identity aborts/discards UI work but cannot undo a committed
+disable. Uncertain responses require refresh/verification, not automatic replay.
+Deploy the current `application` actions and `dx/excshell/1` extension into the
+same workspace so customer admission gates and the publisher API/UI agree.
+
+Disable changes only the canonical connection to `suspended`. It does not
+start an offboarding job, cancel queued work, fence Database authority into
+`draining`, revoke/delete stored grants, delete Files/Database records or call
+Workfront. Customer claims and managed event subscriptions remain retained.
+Existing jobs, writer permits and other organizations are untouched.
+
+Fresh server-side admission checks block normal integration requests, remembered
+session use/refresh, session writes, subscription repair and setup replay.
+Database recovery pauses disabled connections. Already-issued remote operations
+and temporary upload permissions cannot be undone by this switch; safe outcome
+checkpoints may still finish. Adobe/Workfront accounts and direct product use
+are unaffected. Workfront may keep sending notifications, which are not admitted
+for a disabled connection.
+
+`POST /customers/enable` uses the same exact input, permissions, JSON/origin
+checks and revision rules as Disable. It restores `state: active` on the same
+retained connection and returns HTTP 200 with `connectionStatus: active` and
+the current revision. A matching ownership claim is required; incomplete or
+inconsistent connections require reconciliation, not forced activation.
+
+Disabled rows remain selectable for **Enable selected organization** when the
+backend advertises `capabilities.customerEnabling`. Review and type the exact
+hostname to confirm. Enable and Disable are mutually exclusive for a selection;
+read-only users cannot perform either operation. Old backends without the Enable
+capability cannot accidentally expose an unsupported operation.
+
+Enable rejects connections with an offboarding job or an unfinished deletion
+journal (`CUSTOMER_ENABLE_BLOCKED`, HTTP 409). It must never undo deletion
+fences, remove jobs or resurrect erased data. A competing start/disable changes
+the canonical ETag and rejects the stale activation. Lost acknowledgements
+require refresh/verification rather than automatic retries.
+
+Enable does not recreate configuration, grant permissions, repair subscriptions,
+change Database authority or replay provider requests. It restores normal
+admission; existing readiness/authorization gates still apply and retained
+background work may resume normally. The dedicated customer-admin deletion API
+below remains a separate exception to the disabled gate; non-admins stay blocked
+while disabled. Neither publisher state switch authorizes or performs erasure.
+
+### Customer-admin organization deletion (local implementation; not deployed)
+
+The Express add-on can call three `workfront-proxy` POST operations with its
+fresh individual Adobe SPA bearer. No remembered session, publisher permission,
+caller-supplied role, alternate Workfront token or organization header grants
+this exception. Every call verifies the same grant's current Workfront customer
+and authenticated session at the validated canonical hostname, then checks the
+private registry's exact environment/org/customer/host/tenant/connection binding.
+Start and continue require **current** Workfront system-admin authority.
+Normal integration, session, subscription repair and setup operations remain
+blocked while suspended. Enabled connections cannot start deletion.
+
+Exact JSON bodies (no unknown fields):
+
+```js
+{ operation: 'getTenantDeletionContext', host }
+{ operation: 'startTenantDeletion', host, imsOrgId, tenantId, connectionId,
+  revision, idempotencyKey, confirmedHost, consent: true }
+{ operation: 'continueTenantDeletion', host, imsOrgId, tenantId, connectionId,
+  jobId, revision }
+```
+
+`host` is a canonical hostname, not a URL; it is never deletion authority.
+`confirmedHost` must exactly equal the registered host. Identifiers/revisions
+follow the existing lifecycle formats. Keep one UUIDv4 idempotency key and the
+original selected revision for an uncertain start retry; refresh context after
+other failures rather than replaying stale continuations.
+
+HTTP 200 uses `{requestId,data}` and `Cache-Control:no-store`. Data is one of:
+
+```js
+{ disabled: false }
+{ disabled: true, systemAdmin: false, workfrontHost, imsOrgId }
+{ disabled: true, systemAdmin: true, workfrontHost, imsOrgId,
+  tenantId, connectionId, revision,
+  deletion: { supported: true, consentRequired: true, retentionDays: 30,
+    job: null /* or summary */ } }
+```
+
+A summary has exactly the safe fields
+`jobId,status,phase,message,blockers,retryAllowed`; status is
+`blocked | running | complete`. `consentRequired:true` means use explicit Start
+with confirmation, even when a prior publisher-created job is present.
+`consentRequired:false` means the customer deletion journal is already claimed;
+use Continue with its existing job and current revision. Do not infer this from
+message text. Terminal contexts also contain `consentRequired:false`.
+Only completed, verified removal returns
+`removed:true,reconnectAllowed:true`. This terminal context deliberately omits
+`tenantId,connectionId,revision`, so it remains discoverable using the same fresh
+customer-admin verification after registry removal. Its job has
+`status:complete,phase:completed,blockers:[],retryAllowed:false`.
+Non-admins receive no job or connection identifiers. There is no global customer
+listing on this path. HTTP 401 (`IMS_TOKEN_INVALID`/`WORKFRONT_TOKEN_INVALID`, or
+401 from subscription management) means reauthorize; suspension, ownership
+mismatch, stale selection and verification unavailability remain distinct.
+
+Starting persists/reuses the existing canonical offboarding job and Database
+fence, then commits a private connection-bound deletion journal with explicit
+consent. Publisher-started jobs can be adopted only after this confirmation.
+Each explicit continuation claims the journal by ETag and performs bounded work:
+
+1. Revoke all owners' tenant sessions through exhaustive hash-prefix traversal;
+   wait for canonical session, subscription and metadata writers. Unknown Files
+   write acknowledgements retain nonexpiring permits. This includes upload
+   ledger, inbox and revocation-marker writes, not just remembered grants.
+2. Cancel unclaimed queued work and assess the selected Files/Database store.
+   Running/unknown upload, attachment, approval and version outcomes remain
+   blockers; no provider write is replayed to empty the queue. Wait for recorded
+   upload capabilities and the initial 12-minute execution drain.
+3. Inventory current, retired and discovered managed subscription IDs. Verify
+   customer, callback, DOCU/DOCV DELETE, object scope and token suffix before
+   deleting each individual subscription with the freshly verified sessionID.
+   Disabled/frozen owned registrations can be removed. Unrelated callbacks are
+   untouched. Missing configuration requires a verified empty callback scan,
+   not an assumption of provider absence. A discovered callback without private
+   ownership evidence blocks for recovery. Inventory is capped at 64 IDs/type;
+   the existing provider scan's 1,000-row cap remains an explicit recovery limit.
+4. Persist each remote intent **before** DELETE. Empty 200/202/204 and 404 are
+   acknowledgements only: a subsequent GET must prove absence. Lost responses
+   retain intent/lease; continuation reads before any retry and rechecks
+   ownership. Unknown execution leases wait 12 minutes, never trigger blind
+   retries or successful-looking fallback results.
+5. Commit a canonical final-erasure fence closing checkpoint admission; wait a
+   further 12 minutes before erasure. Physically erase revoked sessions, bounded
+   pages of targeted orphan staging/sealed binaries, and every owner/key of the
+   exact Database scope. Database deletes validate identity/digest/revision,
+   use single-record conditional deletion and verify absence. All nine
+   collections are covered, controls last. No shared collection is dropped.
+6. Only after Database/workflow absence, remove subscription secrets/inbox and
+   the legacy ledger/routing marker. Keep canonical/ownership fences until this
+   scope is drained; then conditionally remove the canonical binding and old
+   claim and replace the journal with the minimal receipt. Interrupted final
+   removal remains discoverable. New reservations are denied while the old
+   journal is incomplete, including the registry-removal/receipt handoff.
+
+Files session/object pages process at most 20 records; Database pages delete at
+most 20 documents. Truncated 1,000-object binary pages are repeatedly drained,
+not treated as an exhaustive list. Session/receipt traversals descend hash
+directories. Database authority/credentials failure never selects stale Files.
+The canonical job stays compatible with the publisher's Disable-only UI;
+customer deletion progress is in the separate private journal.
+
+**Consent/retention policy:** `consent:true` authorizes erasing all publisher-held
+integration history, pending/quarantined event metadata, evidence and
+idempotency records after their producer/outcome safety gates clear. This is not
+consent to delete customer Workfront documents/versions/approvals, Express files
+or Frame.io assets; those APIs are never invoked by this lifecycle. No customer
+credential is retained for unattended deletion. Reopening requires fresh
+authorization; closing the UI does not cancel the durable job.
+
+After completion only a token-free receipt remains for **30 days**: version,
+environment, organization ID, host, a customer-binding digest, job UUID and
+completion/expiry timestamps. It contains no subject, tenant/connection IDs,
+subscription IDs, tracking history, encrypted grants or secrets. Expired
+receipts are denied/deleted on lookup; the private
+`tenant-deletion-receipt-cleanup` action also sweeps 20 entries per invocation
+every 15 minutes using a durable cursor. Monitor sweep failures/backlogs; physical
+expiry cleanup is scheduled, not a storage TTL guarantee. Incomplete journals
+and uncertainty fences have no automatic expiry: erasing them would destroy
+the evidence required for safe recovery. No new backup copies are created.
+Runtime/provider activation retention and infrastructure/immutable backups
+remain governed by the publisher/platform retention procedure; this operation
+does not claim immediate immutable-backup erasure. A production rollout must
+verify that procedure and the coordinated backend deployment separately.
+
+All verification here is offline with fake Files, Database and Workfront
+services. Outstanding writers, unknown outcomes, missing ownership evidence or
+provider/Database failures are genuine incomplete-cleanup blockers. Do not
+report a blocked job as removed, or relax its guards to make progress appear
+complete. Deploying or performing live deletion requires separate authorization.
+
+### Experimental offboarding job and admission fence
+
+The publisher UI offers Disable, not deletion. A separately authorized backend API starts one
+durable job for one immutable connection:
+
+- `POST /offboarding` requires both `customers:read` and `customers:offboard`,
+  `Content-Type: application/json`, and exactly
+  `{ imsOrgId, tenantId, connectionId, revision, idempotencyKey }`.
+  Use the selected row's identifiers/revision and a fresh UUIDv4 request key.
+  The logical body is limited to 2 KiB; unknown fields and mixed query/body
+  inputs are rejected.
+- `GET /offboarding?imsOrgId=...&tenantId=...&connectionId=...&jobId=...`
+  requires `customers:read` and exactly those four identifiers.
+- `POST /offboarding/reconcile` requires both permissions and JSON containing
+  exactly `{ imsOrgId, tenantId, connectionId, jobId, revision }`. Use the
+  existing job and its current status revision, not the pre-start selection
+  revision. It fences/drains local admission and saves an assessment; it does
+  not authorize remote cleanup or erasure.
+- `POST /offboarding/sessions` uses the same permissions and exact JSON
+  identifiers/revision as reconciliation. Each call continues a bounded scan
+  of Files-backed sessions and conditionally replaces this connection's grants
+  with token-free revocation tombstones. Outstanding session-write permits
+  block scanning; unknown write acknowledgements do not expire those permits.
+- `POST /offboarding/subscriptions` uses the same permissions and exact JSON
+  identifiers/revision. It prepares a local, job-bound subscription fence and
+  reports `writers_pending`, `operation_pending`, `fenced` or `not_configured`.
+  It does not call Workfront or delete subscriptions/secrets.
+- All routes repeat all platform, verified publisher identity, org and operation
+  checks. The usual bearer/org headers, approved-origin policy and `no-store`
+  responses apply; browser-supplied identity does not authorize either route.
+
+The start conditionally writes the job and `state: suspended` into the same
+canonical organization record. A stale selection or replaced binding is rejected
+without retargeting. The customer claim, subscription records, upload journals
+and other connections are not removed. Duplicate/concurrent starts for the
+original selection return the same job; repeating the original input after a
+lost acknowledgement rediscovers it. Idempotency keys are scoped to one immutable
+connection, not a global batch. Reusing the stored key with a different revision
+is a conflict; a new key does not replace an existing job.
+
+Start and identical start retries select storage from the durable Files marker.
+For a Database-backed connection they apply the same job's Database authority
+fence before returning. Missing credentials, unavailable Database or an
+unfinished migration is an explicit error, never a Files fallback. The canonical
+job/suspension may already be durable: read status, resolve the failure and
+resume the original start input rather than creating a replacement job.
+
+Start returns HTTP 202 with `{ requestId, data }`; status returns HTTP 200.
+`data` includes the job ID, exact connection identifiers, registered hostname,
+current revision and `status: blocked`, `phase: draining_work`,
+`retryAllowed: false`, with an explicit explanation. Retrying the identical
+start to recover its acknowledgement is not a cleanup-execution retry. Customer
+rows expose only the safe job summary; the UI displays it without enabling
+selection, Delete or execution controls.
+
+Fresh canonical checks reject held/cached contexts before new upload allocations,
+capabilities, dispatch/worker claims, attachments, version/approval admission,
+subscription creation/repair, notification admission and OAuth grant use/return.
+Already-issued capabilities and already-sent provider requests can still complete.
+Their outcome checkpoints intentionally remain writable so known results are not
+lost or replayed. These checks are not a cross-store transaction, provider-token
+revocation or proof of draining; encrypted session/checkpoint records may still
+arrive after suspension. These publisher fence APIs alone do not authorize
+connection erasure; the customer-admin lifecycle above adds the required gates.
+
+**Do not invoke these experimental mutations against production customers.**
+These publisher routes do not implement job cancel/reactivate, a complete
+automatic drain or customer-authorized remote cleanup/erasure. Without the
+dedicated customer-admin lifecycle above, a started connection remains
+suspended and the canonical job blocked.
+Deploy all changed backend actions together with the publisher action before
+allowing any invocation; an extension-only deployment does not update the OAuth,
+upload, subscription or webhook admission checks. No new environment settings
+are required and existing publisher permissions are not changed automatically.
+
+The job currently lives in the canonical organization record and is rediscovered
+through that record/listing. It must not be deleted with customer metadata.
+A customer deletion journal/terminal receipt now supplies the separate durable
+handoff before canonical-record purge. Publisher fence routes do not create
+that consented handoff themselves. See the
+[storage decision](plans/tenant-registry-storage-decision.md).
+
+#### Bounded local drain and reconciliation
+
+Subscription provisioning/check/repair now claims one of eight durable
+subscription-write permits in the canonical organization record before any
+subscription persistence. Confirmed producers release their permits, including
+after suspension; unknown Files write acknowledgements retain nonexpiring
+permits. An unconfigured read-only check still writes nothing. Deploy the
+subscription-writing backend and publisher actions together; old, untracked
+in-flight writers are not covered by a publisher-only deployment.
+
+The subscription preparation POST waits for these writers, then conditionally
+fences the exact Files-backed subscription configuration for its existing job.
+Missing configuration is reported separately, not created or treated as a
+remote-absence proof. Current/retired IDs and encrypted webhook secrets remain
+private and intact. A claim tied to a confirmed, released writer may be cleared
+as part of this local fence; uncertain provider outcomes remain retained.
+Untracked legacy operation claims remain pending even after expiry: elapsed time
+does not prove their producer stopped.
+
+Preparation survives a lost fence acknowledgement; GET status and explicitly
+resume with the current revision. Reconciliation rechecks the configuration's
+same-job fence/no-claim state (or confirmed missing configuration) before
+removing `SUBSCRIPTION_DRAIN_UNVERIFIED`. Both storage backends retain
+`REMOTE_CLEANUP_AUTHORIZATION_REQUIRED` and `RETENTION_POLICY_REQUIRED`;
+`readyForRemoval` remains false. This is local preparation, not remote cleanup.
+
+The explicit reconciliation POST returns HTTP 202. For Files-backed connections,
+it conditionally seals the
+exact connection's upload ledger and event inbox with its immutable job ID and
+fence timestamp. Even an absent ledger/inbox receives a durable fence: an
+already-running caller cannot recreate it through an old `If-None-Match: *`.
+An admission write that read before fencing must lose its ETag race and recheck
+the fence on retry. Version-group saves and new version-operation/target claims
+also use admission writes.
+
+Uploads still in `queued` state are cancelled in the same ledger commit:
+they become `failed` with `TENANT_OFFBOARDING_CANCELLED`, and their intents,
+files and references remain retained. A worker that already claimed a transfer
+has changed it to `uploading`; its work is **not** cancelled or replayed.
+Attachments, approvals, unknown outcomes and subscription provisioning are not
+retried automatically. Provider-result checkpoints and inbox-consumption
+checkpoints remain writable and preserve the local fences.
+
+The coordinator reads bounded canonical point records, never Files listing or
+customer provider APIs. For Database-backed connections it uses the selected
+repository to fence authority, recover metadata writers, cancel at most 100
+unclaimed queued intents per call and query exact connection-scoped counts.
+It never assesses the stale Files ledger after cutover. Registry jobs, encrypted
+sessions, subscription configuration, routing markers and binaries remain in
+Files; workflow metadata, events and evidence use Database.
+
+It saves the latest assessment in the durable job and
+returns it as `data.drain` on reconciliation/status responses. This includes:
+
+- `checkedAt`, observed `capabilityExpiresAt` (or null), and `readyForRemoval: false`;
+- counts of queued/cancelled/running/uncertain uploads, pending attachments,
+  approvals and version operations (including unresolved target locks);
+- retained intents, pending inbox events, subscription operation claims,
+  uncertain subscription phases and distinct current/previous managed IDs
+  **as counts only**, without the IDs or secrets;
+- finite blocker codes for outstanding work, capabilities and events, plus
+  a session-drain gate until scanning completes with no outstanding writers,
+  a subscription-drain gate until local fencing is verified, and mandatory
+  remote-authorization and retention-policy gates.
+
+These are **last-observed, nontransactional counts**, not a snapshot or proof of
+draining. Workflow/history counts are nonnegative safe integers, not the old
+Files ledger's lifetime quotas: Database histories can exceed 256 intents/events
+or 512 version operations. Existing Files storage bounds and live admission
+quotas remain unchanged. Invalid Database assessments are rejected before
+writing canonical job progress.
+
+Expired operation claims/unknown outcomes are not cleared by elapsed
+time. Expiry of an observed staging capability removes only that wait reason;
+it never authorizes removal. Session draining requires explicit continuations;
+local tombstones do not revoke already-issued IMS access tokens or remote grants.
+Subscription configuration writers may still checkpoint
+late results, and remote authorization/absence has not been verified. All jobs
+therefore remain blocked in `draining_work`, with cleanup `retryAllowed: false`.
+The list displays the last assessment explanation after Refresh; there are no
+new UI execution controls.
+
+Partial local fences survive interruption and are safe to reapply for the same
+job. A failed/corrupt source read is an explicit error, never an empty assessment.
+A lost assessment acknowledgement may already have committed: GET status first,
+then use its current revision for another explicit reconciliation POST. Stale
+revisions and concurrent canonical changes are rejected, not silently replayed.
+Nothing in this operation deletes private files, registry claims, secrets,
+customer documents or approvals. Existing temporary-file retention still applies.
+
+### Scope and remaining gates
+
+This includes access, publisher-controlled disabling and experimental job/fence
+APIs, **not the
+completed customer administration feature**. There is no browser storage access,
+fixture data, deletion workflow or automated removal. Disable has its own
+selection/confirmation flow and retains all integration data.
+
+Still required: complete session/subscription draining and provider-outcome
+reconciliation, full late-writer protection, customer-authorized remote
+subscription cleanup, resumable cleanup
+execution and audit history, in-product deletion selection/confirmation flows,
+policy-approved retention/backup erasure, and independent-customer
+pilot/production storage approvals. Missing customer cleanup authorization must
+remain blocked, never reported as successful removal.
+
+No workspace selection, deployment, registration or publication is performed by
+these source changes. The active workspace and Production workspace have not
+been inspected because their exports contain credentials. An operator must
+confirm org/project/workspace and capabilities in Developer Console before any
+authorized nonproduction deployment.
+
+Validation:
+
+```sh
+npm run check:admin
+npm run test:admin
+npm run check
+npm test
+npm run build
+```
+
+After authorized nonproduction deployment, use the shell developer URL emitted
+by `aio app run`; verify ready/org/token transitions, denied/authorized users and
+direct endpoint requests **inside Experience Cloud**, not just on the CDN page.
+Authorized and denied shell users have been tested; customer-listing storage,
+ordinary-user/outside-org behavior, Exchange distribution and live provider release
+prerequisites still require their own verification. There is no standalone auth bypass.
+
+If the UI reports an HTML `502`, `503` or `504` instead of JSON, the request
+failed at a delivery gateway rather than returning an application access-policy
+decision. Reconnect retries the request; it cannot repair gateway routing or
+availability. Inspect the failed request's method, URL, status and response
+content type without sharing Authorization headers. Compare a read-only request
+to the documented direct Runtime URL to isolate the additional static-CDN hop.
+Keep both platform validation and the app allowlist enabled; changing users or
+publishing the app is not a demonstrated remedy for a CloudFront origin error.
+Activation metadata can establish whether the custom action was reached, without
+reading input payloads or recording tokens. The UI reports the HTTP status but
+never renders the upstream HTML or private diagnostic payload.
+
+Private publication requires the existing project's Production workspace,
+Developer Console submission, and org administrator approval in Adobe Exchange.
+Approved apps are documented in the Experience Cloud **App Builder Apps catalog**;
+per-user catalog visibility and a separate global-switcher tile are **not**
+established by these checks or by App Builder developer product profiles.
+An unlisted operator may see a link or public static assets but cannot use the
+protected customer APIs. Test administrator, ordinary org member, denied
+allowlisted-org member and outside-org behavior before release. Revoke/unpublish
+through Exchange if publication/visibility is wrong; redeploy the server policy
+to revoke functional access. Do not submit/publish without separate approval.
+
+References: [App Builder security](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/security/),
+[IMS UserInfo](https://developer.adobe.com/developer-console/docs/guides/authentication/UserAuthentication/ims),
+[private distribution](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/distribution).
+
+## Switching App Builder workspaces locally
+
+Download **all** workspace details from Developer Console into this project's
+root. Keep the export private and Git-ignored: it contains Runtime credentials
+and OAuth secrets. The supported Stage, MultitenantStage and Production export
+filenames are ignored, as are `.aio`, `.aio.*` and `.env.*`.
+
+With Node 22 and the AIO CLI available, run:
+
+```sh
+npm run workspace:use -- expressuraproxy-27200-MultitenantStage.json \
+  --frontend /path/to/express-ura --mode singleTenant
+```
+
+Use the actual local frontend directory, not the placeholder path above. This
+helper switches an existing configured checkout with `.aio`, `.env` and its
+application-specific Workfront settings; it does not bootstrap those settings
+from a fresh clone. It uses Adobe's `aio app use` import with merge, workspace confirmation and
+**no service synchronization**. CLI output is withheld to avoid displaying
+credentials. It does not build, deploy, register subscriptions or commit files.
+
+The helper verifies the selected workspace and Runtime credentials, maps the
+exported Web App/SPA clients to `OAUTH_WEB_CLIENT_ID`, `OAUTH_WEB_CLIENT_SECRET`
+and `OAUTH_SPA_CLIENT_ID`, and writes only public deployment variables to the
+frontend's ignored `.env`. No manual client-ID/secret copying is needed when the
+export contains both credentials.
+
+When switching from Stage, its configuration is preserved in private
+`.aio.Stage.backup` and `.env.Stage.backup` files. The new workspace gets a
+separate encryption key and ownership namespace; legacy deletion tracking is
+disabled rather than reusing Stage's webhook token. Existing Runtime files,
+uploads, remembered sessions and subscriptions are not migrated. Re-importing
+the same workspace preserves its encryption key and ownership prefix.
+Files containing credentials and backups are restricted to owner-only access.
+Failed imports restore the previous local configuration.
+
+For a new Production workspace, download its export and run the same command
+with its filename. Set both OAuth credentials' Express callback allowlists and
+required scopes in Developer Console before testing sign-in. Workspace import
+cannot change those registrations. These source changes do not establish
+production OAuth/customer certification.
+
+To restore the original local Stage setup, restore **both** Stage backup files
+and return the frontend to its Stage public configuration; do not treat the
+original Stage installation as a fresh namespace and regenerate its keys.
+Rebuild/restart the frontend after workspace configuration changes. See the
+frontend README for public variables and configuration precedence.
+
+`--mode singleTenant` preserves the current functional integration.
+`--mode multiTenant` selects the experimental fail-closed profile described
+below; naming a workspace MultitenantStage does not enable that profile by itself.
+
+## Multi-tenant implementation status
+
+The `multi-tenant` branch contains an initial, fail-closed backend boundary, not
+a finished public-store service. The default `SERVICE_MODE=singleTenant` preserves
+the existing integration. `SERVICE_MODE=multiTenant` is an experimental,
+publisher-controlled build setting; clients cannot select or override it.
+Do not enable it in the existing deployment expecting a production submission service.
+
+The Workfront action factory resolves **server-owned** identity and connection services:
+
+- `verifyTenantPrincipal(headers)` must validate the individual IMS grant,
+  applicable issuer/client/expiry/scopes and authoritative organization membership.
+  It returns `{ subject, organizationIds }`. A decoded token, email domain,
+  echoed request header or successful legacy validator invocation is not a
+  replacement for that evidence.
+- `findActiveConnection(organizationId)` may override the default private registry
+  reader. It must load the selected organization's
+  authoritatively verified connection from an approved registry. It returns
+  `{ organizationId, tenantId, connectionId, customerId, host, state: "active" }`, or `null`
+  if not configured. IDs must be immutable opaque identifiers of 16–128
+  letters/digits/underscores/hyphens. Replacement connections receive new IDs.
+  `customerId` must be a Workfront 32-hex-character customer ID.
+  The registry must enforce organization/customer/host ownership and one active
+  connection per organization; this function is not a customer-supplied lookup.
+
+The Workfront action now defaults to individual IMS client validation and
+UserInfo plus same-grant Workfront `currentCustomer` and `/session` verification
+against the registered destination. The selected organization header is only a
+registry selector, not authorization evidence. Every permitted data read checks
+current individual access and the stored customer/organization/host binding.
+It does not call IMS organization discovery. The standalone organization-list
+operation, sign-in diagnostic and approval action retain their separate
+experimental IMS membership provider; this phase does not certify or enable them.
+Server-owned principal overrides remain available, including explicit unavailable
+providers. External-customer OAuth approval and publisher hosting/distribution
+still need certification.
+
+### Read-only organization and administrator preflight
+
+The disconnected panel has **Multi-tenant administrator setup (experimental)**.
+The check button is read-only. A separate explicit registration button saves the
+verified binding; it never stores an administrator grant, registers subscriptions,
+calls URA or enables submissions.
+
+In `SERVICE_MODE=multiTenant`, `workfront-proxy` accepts:
+
+- `{"operation":"listTenantOrganizations"}` with primary IMS Bearer authorization.
+  No organization header is needed. The token is validated by
+  `/ims/validate_token/v1` against a configured Web/SPA client, then UserInfo
+  verifies the individual. `/ims/organizations/v6` supplies membership; the
+  expected response is `orgs[]` with canonical `orgRef` values. Only organization
+  IDs are returned, not names, profiles or subjects. Decoded token fields only
+  route token validation; decoded memberships are never trusted.
+- `{"operation":"checkTenantSetup","host":"company.my.workfront.adobe.com"}`
+  requires no organization header. The primary individual grant is validated
+  against the configured OAuth clients and UserInfo before Workfront access.
+  The candidate must be a
+  single-label Workfront hostname ending in `.my.workfront.adobe.com` or
+  `.my.workfront.com`; arbitrary URLs, custom domains, ports and paths are rejected.
+  The fixed `/attask/api/unsupported/cust/currentCustomer?fields=imsOrgID` GET
+  supplies exactly one canonical customer ID and Adobe `imsOrgID`; response names
+  and unrelated fields are not exposed. This is the only setup-specific alternate
+  API-version route and callers cannot select its path, version or query.
+  The fixed `/attask/api/v21.0/session` GET must return one `data` object with
+  canonical `userID` and `customerID`, and boolean `isAdmin=true`. Its customer
+  must match `currentCustomer`. Per the user-supplied Workfront contract, an
+  inactive user is rejected with HTTP 401; no separate `isActive` field is
+  expected. Session credentials and unrelated response fields are never returned
+  or logged. The generic REST transport continues to reject session routes.
+  The authenticated `currentCustomer` response is the customer/organization
+  binding source. No additional standard `CUST/<id>` GET or `isIMSEnabled`
+  field is required: v21 CUST metadata lists no standard operations and marks
+  the object `ASP_ONLY`. Supplied user/customer IDs or administrator claims
+  are rejected.
+
+The successful setup report is explicitly `verificationOnly: true`,
+`connectionActivated: false`, `submissionAllowed: false` and
+`deliveryStatus: "unverified"`. It returns the resolved `organizationId` and
+`customerId`, with `workfrontAccess: "verified"` rather than claiming general
+Adobe organization membership. The panel uses this hostname-first operation,
+not `listTenantOrganizations`; it needs no additional organization scopes.
+The standalone IMS-list operation is not certified by this check. Registered
+Workfront reads use product-specific verification as described above.
+Other Workfront requests are fixed GETs using API v21,
+at most five seconds each, without redirects, cookies, retries or writes.
+Failures retain explicit proxy errors. Logs omit identifiers, and reports omit
+tokens, subjects and user/access-level identifiers. `singleTenant` rejects these operations with
+`MULTITENANT_MODE_REQUIRED` and otherwise preserves the existing integration.
+Upstream setup-read failures name the failed step (current customer or authenticated
+session) and the
+upstream HTTP status when available. The response and safe summary log include
+`setupStage`. Network failures do not invent an HTTP status; raw response bodies
+are not exposed. HTTP 422 is a non-retried `WORKFRONT_INVALID_REQUEST`, not a
+service-unavailable error.
+
+Contracts were checked against the [Adobe IMS SDK](https://github.com/adobe/aio-lib-ims/blob/master/src/ims.js),
+[UserInfo reference](https://developer.adobe.com/developer-console/docs/guides/authentication/UserAuthentication/ims),
+[Workfront query wildcards](https://experienceleague.adobe.com/en/docs/workfront/using/reporting/reports/report-elements/understand-wildcard-filter-variables)
+and the public [API Explorer](https://developer.adobe.com/workfront/api-explorer).
+The Explorer's v21 metadata exposes `USER.customerID`, `USER.accessLevelID`,
+`ACSLVL.isAdmin`, `ACSLVL.customerID`, `CUST.imsOrgID` and `CUST.isIMSEnabled`.
+Field metadata alone does not establish a callable GET operation; the live
+preflight confirmed HTTP 422 on the removed standard CUST GET after the current
+customer, active-user and administrator checks succeeded.
+The IMS SDK establishes the standalone organizations endpoint, **not** its response
+schema or scopes. The current Workfront credentials produced `invalid_scope` for
+that operation. The user supplied and approved the `unsupported` current-customer
+route; a credential-free probe returned HTTP 401. Authenticated customer lookup,
+wildcard behavior under this exact IMS grant and administrator/customer
+permissions still need live confirmation.
+Unexpected contracts are rejected, not guessed or silently accepted.
+
+OAuth popup success does not imply that Workfront setup succeeded.
+The resolved customer and organization appear after all checks pass, without an
+organization picker. Failed IMS calls report their stage (token validation
+or organization discovery), HTTP status and a whitelisted OAuth error code where
+available. Raw upstream descriptions, profiles and token values are never returned.
+The panel also shows the safe error code and UUID request reference.
+The Workfront-based setup establishes product-specific customer access through
+authenticated server reads, not decoded token memberships or caller-supplied IDs.
+
+For a live check, the publisher must set `SERVICE_MODE=multiTenant` in the new
+workspace, build/deploy its actions, rebuild/reload the frontend, then sign in
+using **Sign in and check administrator setup** after entering the Workfront
+hostname. A denial or response-contract error is reported explicitly; no
+unapproved scope or fixed-organization validator fallback is used.
+No local service-mode change, backend build/deployment or customer mutation was
+performed by implementing this slice.
+
+### Persistent registration and registered-user access
+
+The Workfront proxy accepts two additional multiTenant-only operations with
+primary IMS Bearer authorization and no required organization header:
+
+- `{"operation":"registerTenantConnection","host":"company.my.workfront.adobe.com"}`
+  freshly verifies the individual, same-grant customer and session, requires
+  boolean `isAdmin=true`, then reserves and activates the matching immutable
+  registry binding. Browser-supplied organization/customer/connection IDs and
+  administrator assertions are rejected. Registration is explicit consent to
+  save a shared organization binding, not permission to submit documents.
+- `{"operation":"connectTenant","host":"company.my.workfront.adobe.com"}`
+  verifies the individual's own customer/session without requiring admin rights,
+  then requires an already-active matching registry connection. It cannot
+  provision, repoint, suspend or resume a connection.
+
+Both return `{ requestId, data: { serviceMode: "multiTenant", registered: true,
+tenantId, connectionId, imsOrgId, workfrontHost, submission } }`. The `submission`
+descriptor always has `allowed:false` and `deliveryStatus:"unverified"`.
+Registry `state:"active"` means the binding/claim is registered, not that
+subscription provisioning or submission readiness is complete.
+
+An explicit repeat of registration reuses the reserved identity, including after
+an uncertain acknowledgement; no automatic retry or rollback occurs. Failures
+remain visible with their reconciliation flag. Suspended or conflicting
+connections require administrator resolution, not setup replay. No user or
+administrator grants are persisted in registry records.
+
+The experimental panel offers **Sign in to registered instance**, optional
+tenant-bound remembered sign-in, ESM project search and approval-template reads.
+Panel-only access uses fresh SPA PKCE and keeps tokens in memory. An explicit
+**Open experimental submission form** button checks submission admission before
+entering the existing workflow; sign-in alone never starts a submission.
+Normal Connect and the single-tenant workflow are unchanged.
+
+### Automatic deletion subscription setup (experimental)
+
+After registering the connection, a system administrator can explicitly run
+`{"operation":"provisionTenantSubscriptions","host":"company.my.workfront.adobe.com"}`.
+The panel exposes **Sign in and set up deletion subscriptions**. This changes
+Workfront subscription configuration, not documents. It is not run by registration,
+ordinary-user sign-in or project search.
+
+The backend freshly validates the individual grant, customer/organization binding
+and `/session` administrator status against the active immutable registration.
+The user confirmed that the same-grant session response includes `data.sessionID`.
+Only that backend response supplies the Event Subscription API's documented
+`sessionID` header. The credential stays in invocation memory; it is never
+persisted, returned or application-logged. No browser cookie, password, pasted
+session ID or stored administrator fallback is used.
+
+The managed pair is organization-wide **DOCU/DELETE** and **DOCV/DELETE**, without
+object-ID or field filters. Provider requests use the fixed registered host and
+`/attask/eventsubscription/api/v1/subscriptions`. Each slot has a durable
+conditional create intent before POST. Competing administrators cannot acquire
+the same intent. A lost acknowledgement is reconciled by exact managed callback
+URL and authoritative subscription GET; it is never permission to replay POST.
+A documented definite 400/401/403 create rejection releases that slot for an
+explicit later attempt. A create that was never sent after an uncertain storage
+acknowledgement can require publisher reconciliation rather than an unsafe retry.
+Unrelated subscriptions are never altered or deleted.
+
+Authoritative GET must confirm provider ID, customer, exact callback, object/event,
+unfiltered coverage, v2, masked authentication-token suffix, and explicit null
+health fields. Live Workfront GET responses use `objId:""` for all objects and
+`subscriptionUrl.disabledAt` / `frozenAt`; the documented `objId:null` and
+`subscription_url.disabled_at` / `frozen_at` format also remains supported.
+If both health formats appear, every supplied status must confirm enabled/unfrozen
+state; one healthy alias cannot hide a disabled one. Missing fields are not
+interpreted as healthy. Non-empty object IDs and filters remain forbidden.
+Where returned, `base64Encoding` must be false, `ownerType` must be `ADMIN` and
+`userId` must be null; encoded payloads and user-limited coverage are rejected.
+Only an otherwise matched, app-owned v1 subscription is
+upgraded using the documented single-subscription version endpoint and reread.
+Verification failures name each failed field and a safe category (missing, null,
+unexpected type or masked-token mismatch) in the panel error and Runtime
+`subscriptionChecks` log field, with `setupStage` identifying DOCU or DOCV.
+No actual provider field values, tokens or callback URLs are included. These
+diagnostics do not relax validation or authorize a replacement create.
+The full webhook token is not returned by Workfront; its masked suffix is the
+available configuration check, not independent proof of end-to-end authentication.
+Unknown list envelopes or inconsistent pagination fail explicitly without another
+create. The current bounded reconciliation reader supports bare arrays and paged
+`data` arrays with `page`, `limit`, `page_count`, and `total_count`; live response
+compatibility still requires testing.
+
+Each subscription has an independent random 32-byte webhook token. Recoverable
+tokens are AES-256-GCM encrypted in a separate private, environment/connection-scoped
+Files record, using the existing protected `OAUTH_TOKEN_ENCRYPTION_KEY` and
+purpose/environment/route/object-specific authenticated data. Verification uses
+only token digests and constant-time comparison. The Workfront action now receives
+that key as a final Runtime default; no key or token enters generated JSON config.
+Do not rotate that key or change the callback destination without a planned
+recovery: automatic secret rotation/replacement is not implemented.
+
+The publisher callback base is generated from `AIO_runtime_namespace` (or the
+existing namespace-valued `WORKFRONT_OWNER_NAMESPACE`) at build time:
+
+```text
+https://<namespace>.adobeioruntime.net/api/v1/web/expressuraproxy/workfront-delete-events/<connection-route>/<DOCU-or-DOCV>
+```
+
+Clients cannot select it. Deploy the updated receiver and Workfront action
+together before using the button. The receiver has `provide-api-key:true` for
+private Files access, `final:true`, and activation logs disabled. Legacy
+singleTenant configuration, receiver URL and token contract remain unchanged.
+
+Tenant ingress validates the exact route, per-subscription secret, active registry
+identity/claim, customer, subscription ID and strict v2 DELETE schema for the
+entire batch before writing. A single conditional inbox write durably commits
+minimal ID digests/type/source times and first/last-observed delivery for that
+subscription before 200. No fire-and-forget worker or self-ping is used. The
+3.5-second cancellation budget covers ingress storage transports; real Runtime
+cold-start/Files credential-initialization performance must still be measured
+against Workfront's five-second requirement.
+
+The provisional unmatched inbox is capped at 256 unique document/version digests
+and 128 KiB per connection, with 24-hour logical expiry. Replay/older events do
+not replace newer evidence. Incoming events and setup provisioning prune
+expired entries. Overflow, conflicting writes and non-durable writes return
+non-2xx for Workfront retry; full deleted-object payloads are not retained.
+Scheduled physical erasure for idle tenants, tracked-asset matching/private
+processing, restoration/gap handling and production capacity/retention approval
+remain release gates. This is not a permanent archive or a usable deletion-proof
+lookup; tenant proof queries remain disabled.
+
+A successful response reports `registrationStatus:"registered"`, both
+`subscriptions[]` with `checkedAt`, `deliveryStatus:"unverified"|"observed"` and
+nullable `firstObservedAt`, and **`submissionAllowed:false`**. Delivery becomes
+observed only after a genuine authenticated event is durably accepted, separately
+for DOCU and DOCV. An old observation does not prove ongoing health. Provider
+registration is reread on each explicit setup/recheck; there is no unattended
+administrator grant or background health/repair service yet.
+
+### Authenticated deletion-registration health and explicit repair
+
+The multiTenant Workfront proxy provides four strict operations:
+
+- `{"operation":"getTenantSubscriptionStatus"}` is the silent login/status
+  operation for all connected users. Input accepts **only** `operation`.
+  The current same-grant Workfront session, not browser roles or IMS membership,
+  determines `isAdmin`; current customer/host must match the immutable registered
+  connection. It returns `{requestId,data:{tenantId,connectionId,imsOrgId,
+  workfrontHost,isAdmin,submissionAllowed,health?}}`. Ordinary users receive only
+  this compact decision, never health diagnostics, subscription details or
+  timestamps, and make no provider subscription-management requests.
+  Administrators automatically run the read-only check below using their current
+  ephemeral same-grant Workfront `sessionID`, without another OAuth popup.
+  Successful and failed check attempts share a durable per-connection 60-second
+  rate window; explicit check/repair remains available independently.
+  Healthy and stale-admissible admins receive no `health` field. An administrator
+  with a failed verification receives `health` even when the previous verified
+  condition still permits ordinary-user uploads. Blocked administrators also
+  receive the full report described below. An absent subscription record
+  returns `not_configured` without creating records, secrets or subscriptions.
+  A concurrent check/repair returns the safe saved decision; session/identity,
+  binding, storage and unexpected failures remain explicit errors.
+- `{"operation":"getTenantSubscriptionHealth"}` requires a freshly verified
+  same-grant Workfront system administrator (`403 WORKFRONT_ADMIN_REQUIRED` for
+  ordinary users). It returns saved health and delivery observations without
+  querying the Event Subscription API. Input accepts only `operation`.
+- `{"operation":"checkTenantSubscriptionHealth","host":"company.my.workfront.adobe.com","tenantId":"<exact registered ID>","connectionId":"<exact registered ID>"}`
+  freshly verifies the administrator with the same individual grant, host and
+  immutable tenant/connection IDs before subscription access. It only GETs
+  Workfront; uncertain creation can be reconciled to an exactly verified owned
+  provider ID locally, but checking never creates, enables or upgrades subscriptions.
+- `{"operation":"repairTenantSubscriptions","host":"company.my.workfront.adobe.com","tenantId":"<exact registered ID>","connectionId":"<exact registered ID>"}`
+  uses the same fresh-administrator binding. It completes managed setup, safely
+  reconciles uncertain creation and replaces a missing managed registration only
+  after provider 404 **and** an exhaustive bounded exact-callback scan.
+  At most ten pages of 100 entries are scanned; malformed or incomplete lists,
+  permissions failures and timeouts never establish absence. An empty first page
+  with consistent zero totals accepts either zero or one total pages. This does
+  not relax the provider-404 prerequisite for replacement.
+  Listing supports the observed Workfront response
+  `{subscriptions:[...],meta:{page,limit,page_count,total_count}}`, the earlier
+  `data` envelope and bare-list responses. Paged envelopes must have consistent
+  totals across pages and the exact expected row counts. A full final page ends
+  at its verified page count rather than requiring an out-of-range extra request.
+  A callback found on any page prevents absence-based replacement.
+
+The three detailed administrator operations return
+`{requestId,data:{tenantId,connectionId,imsOrgId,workfrontHost,
+monitoringMode:"authenticated",maxAgeMs:86400000,status,submissionAllowed,
+possibleGapSince,subscriptions}}`. Overall `status` is `healthy`, `stale`,
+`not_configured`, `attention_required`, `unavailable` or `unknown`. Each of the
+two ordered DOCU/DOCV DELETE entries contains only `objCode`, `eventType`,
+`status`, nullable `checkedAt`, nullable `lastHealthyAt`, a safe `message`,
+nullable `firstObservedAt`/`lastObservedAt`, and `repairStatus`
+(`idle`, `required` or `unknown`). Entry status additionally distinguishes
+`missing`, `disabled`, `frozen` and `mismatch`.
+Failed attempts can also contain an optional strict `diagnostic`:
+`{stage,code,httpStatus,reason}`. `stage` identifies `lookup`, `list`,
+`verification`, `create` or `upgrade`; `httpStatus` is the response status or null.
+Codes/reasons are fixed allowlists describing HTTP rejection, unreadable JSON,
+error envelopes, unrecognized lists, inconsistent pagination, transport failure,
+configuration verification or scan limits. No provider response body/message,
+credential, token, request URL or headers are retained in diagnostics. Successful
+verification clears the diagnostic. Older health records without it remain valid.
+
+The UI must check status silently: show no health UI to ordinary users and only
+a generic ask-administrator configuration message when blocked. An administrator
+with any configuration or verification problem sees only the actual problems,
+safe request diagnostics and recovery controls, with all submission forms/data
+hidden. The UI distinguishes confirmed upload-blocking problems from inconclusive
+checks that still allow ordinary-user uploads. Healthy/stale-only administrators
+see no health UI. A healthy check merely in progress does not become a failed
+verification; previous failure diagnostics remain visible during a recheck.
+**Check again** explicitly rechecks using the current same-grant administrator
+session and bypasses the quiet 60-second rate window without opening a new OAuth
+popup; explicit repair still requires fresh administrator sign-in.
+The status role/decision is **not** repair authorization: repair independently
+revalidates the current administrator and exact immutable connection IDs.
+Ordinary-user status is saved connection-shared evidence, not a live privileged
+provider check. Ordinary grants cannot be assumed to have subscription API
+access. No administrator credential is retained or impersonated, no unattended
+monitoring is claimed, and a later provider failure is discovered on an
+authorized administrator check rather than by a background administrator token.
+
+**Twenty-four hours is an overdue-warning threshold, not an access expiry.**
+Previously verified setup remains admissible when stale or when a later check
+is unavailable/permission-denied. No daily administrator sign-in is required.
+The store keeps the last authoritative condition separately from the latest
+attempt, so a failed read cannot clear a known disabled, frozen, missing or
+mismatched registration. Absent initial verification and unresolved mutation
+uncertainty also block new submissions. The same persisted decision gates
+submission context, upload allocation/continuation, worker admission and new
+document/version/approval claims. Status/evidence reads, confirmed-operation
+reconciliation, tracked-group persistence and independently authorized requester
+recall remain usable. `submissionAllowed` covers deletion prerequisites and the
+experimental submission policy only, not project permissions or other services.
+Successful checks of unchanged bindings do not invalidate in-flight upload
+readiness revisions merely because their verification timestamps changed.
+
+Expected provider check failures return HTTP 200 health reports after durable
+persistence; identity, binding, concurrent-claim, storage and unexpected failures
+remain explicit errors on detailed operations (silent status alone handles
+concurrent-claim conflicts by reading the saved decision). Per-connection ETag
+claims serialize setup/check/repair.
+Deploy the updated Workfront proxy and frontend together for the expanded strict
+status/diagnostic contract. No new environment setting or secret is required.
+Other existing health readers remain compatible with the optional retained field.
+Mutation uncertainty is saved **before** POST or the supported v2 upgrade PUT.
+Lost acknowledgements never authorize a blind duplicate POST. Disabled/frozen
+or mismatched registrations require manual recovery unless the already-supported
+exact-owned v1-to-v2 upgrade applies; no guessed enable/recover endpoint is used.
+Unrelated subscriptions and customer documents are never changed.
+
+Replacement retains the same connection-bound webhook secret and bounded prior
+provider IDs, so already-authenticated old deliveries can still be accepted and
+matched to retained tracking during/after repair. Receipts, evidence and upload
+tracking are not erased. `possibleGapSince` conservatively retains the earliest
+known interruption or overdue-verification boundary; successful repair does not
+recover missed notifications or establish continuous coverage. Notification
+inactivity never causes failure, and delivery observations never establish
+provider health.
+
+Legacy saved registrations retain their actual verification timestamps; no
+fresh defaults are synthesized. Legacy numeric inbox delivery values represent
+only the first observation, with last observation remaining null until a genuine
+new authenticated delivery. Deploy the updated Workfront action **and receiver
+together**: new readers accept old records, but older readers do not understand
+the new observation/repair fields. This is authenticated, administrator-triggered
+verification/repair, not unattended monitoring: no renewable administrator grant,
+new environment setting or new secret is introduced. Live provider/list
+compatibility and Runtime storage behavior still require explicit deployment
+validation; local tests perform no cloud mutations.
+
+Local tests/builds do not certify live subscription creation, challenge-message
+compatibility, provider list schema, external-customer authorization or production
+storage. No subscription creation, document mutation or cloud deployment is
+performed as part of local implementation. The publisher owns deployment and
+the explicit live administrator test.
+
+### Read-only sign-in diagnostic
+
+`workfront-proxy` accepts `{"operation":"diagnoseSignIn"}` with an individual
+IMS Bearer authorization header. It retains exact CORS origins, POST/JSON,
+raw-platform-field and request-size restrictions. No other body fields are
+accepted, including tokens, hostnames, URLs or organization overrides.
+Unlike ordinary requests, this narrow operation can check Adobe individual
+identity before requiring the configured organization header.
+
+The frontend uses its existing panel-only SPA PKCE exchange, not the remembered
+Web App/session flow. The action verifies the grant at the fixed Adobe
+`/ims/userinfo/v2` endpoint. It returns no subject, profile, tokens, project
+records, session capability or connection credentials. It does not save/revoke
+sessions, create connections, register subscriptions or change customer data.
+
+The HTTP 200 diagnostic report is explicitly `diagnosticOnly: true` and contains
+`serviceMode`, `organizationScope`, and three checks (`adobeIdentity`,
+`organizationAccess`, `workfrontAccess`). Each has an explicit
+`verified`, `unverified`, `failed`, or `notChecked` status, code and bounded static
+message. Check failures are reported, not converted into a connected state;
+transport/input errors retain ordinary error responses.
+Logs contain request IDs and check statuses, not identity/profile/token values.
+
+- In `singleTenant`, organization scope means **configured-backend authorization**
+  through the existing validator, not discovery or proof of external membership.
+  A different/missing organization header leaves it unverified.
+- In `multiTenant`, membership must come from the trusted principal provider and
+  match the individual verified by UserInfo. Missing providers remain unverified.
+  Unauthorized organizations never reach registry lookup. Verified membership
+  with a missing/unavailable connection remains distinct from failed membership.
+- Workfront is queried only after organization authorization and destination
+  resolution. The action sends one GET to fixed `PROJ/search` with `fields=ID`,
+  `$$LIMIT=1`, `$$FIRST=0`; it uses the primary sign-in token, rejects redirects,
+  bounds the probe to at most five seconds and never retries. The reported
+  `workfrontHost` is the configured or resolved destination, never caller input.
+  This is not an administrator, URA, webhook or submission-readiness test.
+
+This source must be deployed before the new frontend button can report results.
+It does not enable unfinished multi-tenant operations or weaken ordinary gates.
+
+### Persistent connection registry
+
+The experimental service now has a private, Files-backed registry. It stores
+bounded organization records and matching Workfront customer claims under
+environment-qualified hashed keys, without the global development upload index.
+After verified membership, connection lookup uses this registry unless a trusted
+server adapter is supplied.
+
+Server-side onboarding can reserve an immutable identity with `beginConnection`,
+then use `activateConnection` after actual identity/admin/ownership verification.
+These remain private library methods; the narrow `registerTenantConnection`
+operation invokes them only after server-side administrator/customer verification.
+Activation requires a matching customer claim; concurrent setup cannot create
+two active connections for one organization or assign the same customer to two
+organizations. Active connections cannot be repointed to another host/customer.
+`suspendConnection` retains the record and claim and prevents setup replay from
+reactivating it.
+
+Conditional writes use `If-None-Match` and ETags. Multi-record activation is **not
+a transaction**: incomplete reservations and claims survive failures. Unknown
+acknowledgements are explicit errors, and an explicit retry reconciles the same
+identity rather than generating another connection or automatically rolling back.
+Missing/corrupt claims or unavailable storage never become an active connection.
+
+This is a provisional registry implementation, not a complete production data
+plane. Live storage guarantees, capacity/residency/cost approval, paginated
+offboarding/retention, replacement connections, job/asset stores and secret
+management remain separate work. Existing single-tenant sessions/uploads are
+untouched, and submission permission remains blocked.
+
+The Workfront boundary, with its default product-specific verifier or a trusted
+server-supplied adapter:
+
+- Validates the individual before registry access and verifies same-grant
+  Workfront customer access before exposing a connection or reading projects.
+  Custom membership adapters retain their prior membership-before-registry flow.
+- Restricts destinations to canonical tenant Workfront hostnames and retains
+  individual user authorization, fixed API paths, redirect rejection and limits.
+- Supports ESM project search, document/version reads and tenant-owned upload
+  status/temporary-file cleanup. It rejects broader generic REST actions and
+  SessionID access.
+- Requires the same signed-in individual IMS grant for invocation and Workfront
+  access; separate-grant identity binding is not implemented.
+- Derives versioned resource ownership from service environment, tenant,
+  connection, organization and verified individual, without reinterpreting old
+  ownership hashes.
+- Supports `{ "operation": "getTenantContext" }` on `workfront-proxy`, using the
+  ordinary IMS authorization and selected-organization headers. The sanitized
+  response includes tenant/connection IDs, `imsOrgId`, `workfrontHost`, and
+  `submission: { allowed: false, code, message, deliveryStatus: "unverified" }`.
+
+This bootstrap descriptor deliberately does not grant submission permission.
+The separate `getTenantSubmissionContext` operation checks the approved
+experimental policy below. Arbitrary generic document mutations remain blocked;
+the connector is not certified for commercial multi-tenant use.
+Legacy remembered-session, upload/worker and deletion
+lookup paths remain unavailable instead of reading/writing shared development
+records. The multi-tenant webhook accepts only its separate authenticated
+connection/object routes and bounded private inbox, never the legacy receiver
+contract or deletion-proof namespace.
+
+### Experimental reuse of the existing approval connector
+
+The publisher approved using the same user-authenticated connector as the working
+singleTenant integration for experimental multiTenant testing. `approval-proxy`
+now enables `listTemplates`, `getTemplate` and `getApproval` with the existing
+request/response contracts and normalizers. The destination is always the
+verified registered customer's host, never the configured legacy host or a
+caller-supplied URL.
+
+Primary IMS authorization and `X-Workfront-Access-Token` must be the same grant.
+The default verifier uses the same configured-client IMS validation/UserInfo,
+fixed Workfront currentCustomer/session reads and active immutable registration
+as project search. Ordinary-user access is sufficient; no administrator token,
+technical account, extra OAuth scope or organization discovery is introduced.
+Provider denials remain explicit errors without alternate credentials, hosts or
+automatic retries.
+
+Deploy the updated **approval-proxy** and **workfront-proxy**, then reload the
+updated add-on. In registered-instance access, sign in or explicitly resume,
+click **Load registered-instance approval templates**, and choose a template to
+check detail access. The publisher confirmed live template listing/detail loading
+on the current registered instance. These controls only read data. The separate
+guarded experimental submission path below now enables first submissions.
+
+Commercial approval is a release gate, not a reason to redesign this working
+experimental user-token route. The current
+[official OpenAPI source](https://github.com/AdobeDocs/workfront-apis/blob/main/static/unified-approvals-connector.json)
+documents template listing and multi-stage workflows through a distinct public
+gateway, but its technical-account-only, same-IMS-org authorization is not
+interchangeable with this per-user integration. No gateway/technical-account
+fallback is implemented.
+
+Offline validation passed backend syntax checks and 159 targeted backend
+regressions, including real default identity flow, two registered tenant hosts,
+same-grant/binding rejection, explicit connector denial and preserved write
+guards. Frontend typecheck, 97 related tests and the hardened build also passed.
+This describes the earlier read-routing milestone, not live submission evidence.
+
+### Guarded experimental first submissions
+
+The publisher approved `experimental-registration-v1`: fresh individual/customer
+binding plus both saved, confirmed managed DOCU/DELETE and DOCV/DELETE
+registrations. Build configuration enables this policy only in `multiTenant`.
+It does not check ongoing provider health, require a synthetic delivery probe or
+claim that a previously registered subscription is still healthy.
+
+- `getTenantSubmissionContext` returns the immutable tenant/connection/org/host,
+  policy and registration check timestamps, and upload `maxBytes`/`contentTypes`.
+  The frontend compares the immutable binding and checks it again before export.
+- Public `prepareUpload`, `refreshUpload` and `finishUpload` use only the scoped
+  service. The readiness revision binds policy, environment, connection,
+  receiver, upload settings and both subscription identities/checks.
+- `attachTenantDocument` accepts only `uploadId` and `projectId`. It verifies
+  ownership and project access using the same fixed v22.0 ESM metadata API as
+  project search, journals intent before its only DOCU POST and
+  returns only confirmed `{ ID, currentVersionID }`. No browser-supplied DOCU,
+  DOCV or upload handle can enroll tracking.
+- Tenant `createApproval` requires that same individual's retained confirmed
+  attachment, submission UUID and exact version. A conditional journal claim
+  records the template/path digest before POST. Success requires provider
+  confirmation and a durable `confirmed` journal record.
+- A definite provider rejection permits only the same request to be retried;
+  the UI continues automatically only for explicit Frame.io readiness rejection.
+  Concurrent attempts, changed request digests, unknown writes and lost storage
+  acknowledgements cannot authorize another POST. Confirmed and unknown journals
+  survive temporary-file cleanup.
+
+Rebuild/deploy the Workfront action, private upload worker and approval action
+with the existing MultitenantStage configuration, then reload the frontend.
+Complete subscription setup if necessary, sign in as an ordinary registered
+user, and explicitly open the experimental form. A publisher-authorized Submit
+test should confirm the Workfront attachment/template and integrated Frame.io
+review. No deployment or live document mutation was performed by the assistant.
+
+Version groups/recall were outside that initial slice and are now connected in
+the following section. Proof-driven receipt cleanup, continuous health/repair,
+cross-tenant retention coordination and commercial/external-customer certification
+remain open. Legacy stores and arbitrary generic writes stay inaccessible.
+
+### Guarded experimental tenant version updates and recall
+
+Under the existing experimental policy, the Workfront proxy now routes
+`getVersionContext`, `recallApproval`, `attachVersion`, `getVersionOperation`,
+`getSubmissionGroup` and `saveSubmissionGroup` through the verified customer
+connection. Every request uses the signed-in individual's matching grant.
+Responses bind the result to tenant/connection/org/host; the frontend rejects
+substituted or unscoped responses.
+
+The existing version coordinator is reused with a tenant-only adapter, never
+the legacy version store. Groups, operation journals and target locks live in
+the scoped upload control ledger, bounded per connection to 50 groups, 256
+operations, 256 target locks and the existing shared 512 KiB metadata ceiling.
+Those pre-cutover Files bounds are unchanged. Only the separately injected,
+default-off Database cutover removes the lifetime count ceilings.
+Groups/operations are individual-owned; document locks coordinate the whole
+connection. Per-record fingerprints plus conditional ledger commits protect
+concurrent revisions without an organization-wide index or listing customers.
+Retained records survive temporary binary cleanup; lifecycle reclamation remains
+production work and capacity exhaustion rejects explicitly.
+
+Only current-user, server-confirmed attachments may be enrolled in groups or
+targeted for version operations. Exact submission/document/version/project
+associations are checked against the trusted ledger. Untracked external heads,
+superseded versions, foreign owners/connections and browser destination overrides
+fail closed. New first submissions use this coordinator to create tracked DOCUs;
+version updates create DOCVs on the same target. Project ESM checks use v22,
+while normal document/version operations keep the configured API version.
+
+Recall requires the exact pending approval, editable access and the verified
+current requester, rechecked immediately before DELETE. Pending/unknown states
+block version writes. Durable operation/target claims precede mutations;
+confirmed returned attachment IDs are journaled before secondary reads and
+enrolled in the tenant attachment ledger before completion. Lost storage
+acknowledgements can reconcile server-confirmed results without another POST.
+Unconfirmed provider writes remain unknown and cannot authorize replay.
+
+The frontend reuses the established page mapping, fixed project/format/scope,
+group recall, added/excluded page behavior and partial-update recovery.
+Customer-bound group references use a v2 envelope at the existing Express
+metadata key; old clients reject it without overwriting. Legacy unbound links
+are not silently migrated. Explicit group-link removal changes shared Express
+metadata only, not remote assets, approval state or retained operation journals.
+Tenant history never calls the legacy deletion-proof cleanup path.
+
+Rebuild/deploy all shared-ledger consumers together, including the Workfront
+proxy, private upload worker and approval proxy, then rebuild/reload the panel and
+Document Sandbox. No new environment settings, secrets or subscriptions are
+required. The publisher should test a new first submission, pending-approval
+blocking, confirmed requester recall, an edited new version on the same DOCU,
+new approval/Frame.io review, and persistence after reopening Express. No
+deployment, upload or recall was performed by the assistant.
+
+Deploy while uploads/submissions are idle; older backend readers reject the new
+ledger fields, so rollback requires compatible readers rather than deleting
+tracking. Offline validation passed 138 targeted backend tests, backend syntax
+checks, 186 frontend tests, typecheck and the hardened build. Existing bundle-size
+warnings remain.
+
+### Tenant deletion evidence and explicit shared-link removal
+
+The publisher confirmed the first experimental end-to-end live submission
+succeeded. The next slice adds `getTenantDeletionEvidence`, accepting 1-20 strict
+`{ submissionId, documentId, documentVersionId }` triples. Normal individual/
+customer verification resolves the immutable connection. No browser host,
+organization, owner or enrollment override is accepted.
+
+Processing is bounded and on demand in this authenticated lookup, not in the
+3.5-second webhook ingestion path. It reads the connection's validated registration,
+bounded inbox and scoped retained attachment ledger. Only exact server-confirmed
+attachments can match; early events remain buffered until tracking is confirmed.
+DOCU matches that document's tracked versions; DOCV matches only the exact version.
+Pre-attachment events are not adopted. Unknown attachment outcomes stay untracked.
+
+For matched assets, the latest event time/type is journaled on the retained intent
+before the corresponding inbox entry is consumed. CAS retries preserve concurrent
+events; a newer notification cannot be consumed using an older snapshot. Failed
+or uncertain commits never return successful evidence or discard uncommitted
+tracking. Matched evidence survives temporary binary cleanup. Unmatched digests
+retain the existing 256-entry/24-hour logical-expiry bound; overflow still rejects
+for provider retry. No global or legacy deletion archive is consulted.
+
+Responses include the verified tenant/connection/org/host, historical event
+times and reasons only for the current owner's exact triples. They always state
+`automaticCleanup:false` and `restorationStatus:"unverified"`. The publisher
+explicitly chose preserving links and requiring confirmation when restoration
+cannot be established. No 404, permission error or old DELETE event proves current
+deletion. The old tenant `getDeletionStatus` route remains blocked.
+
+New frontend receipts use a compact v2 connection table under the existing
+metadata key, without duplicating whole collections. Legacy links stay unverified
+and are not silently migrated. Saved-link removal remains an explicit,
+root/document-bound, exact-identity metadata edit; it never mutates Workfront.
+
+Rebuild/deploy the backend actions together (including consumers of the shared
+upload ledger such as the private upload worker and approval proxy), and rebuild/
+reload the frontend. Older backend/client readers intentionally fail closed on
+new metadata fields/versions. No new secrets or environment changes are needed.
+Publisher testing should use new v2 receipts and only intended real deletions.
+No live mutation or deployment was performed by the assistant.
+
+Unattended processing, periodic physical retention cleanup, authoritative
+restoration/coverage detection, automatic proof-driven pruning and continuous
+health remain release work; historical evidence does not complete those gates.
+
+### Experimental tenant upload and trusted attachment foundation
+
+The internal `createTenantUploadService` reuses sealed streaming without the
+legacy global upload index. Each immutable environment/tenant/connection binding
+has its own private ledger and staging/sealed objects. Conditional commits reserve
+bytes and a retained submission intent together; provisional limits are 50 live
+allocations, 256 retained intents and 512 KiB metadata per connection. These
+Files bounds remain until a verified Database cutover. Execution
+admission is one job per individual and two per connection.
+
+Private workers reconstruct the active registered binding from their own
+individual IMS grant, verify ownership before claiming, and recheck identity and
+readiness before transferring sealed bytes. Tokens are never saved in upload
+metadata. Dispatch uncertainty, changed source bytes and unknown remote outcomes
+retain references rather than authorizing another transfer.
+
+The internal attachment coordinator records creation intent before its only
+document POST and durably records the exact returned DOCU/current-DOCV IDs before
+reporting tracked success. Browser-supplied document/version IDs cannot enroll
+tracking. Missing version identity, provider errors (including definite
+rejections) and uncertain acknowledgements conservatively require reconciliation,
+not another POST. Retained intent/status survive temporary-file deletion.
+
+`getUploadStatus` and `deleteUpload` use this scoped store after normal
+individual/customer verification without requiring new-submission readiness.
+The guarded submission operations above now route to the same service. Its
+default experimental admission provider checks the saved registration pair;
+without the exact enabled policy, internal mutations still fail closed.
+
+Known-connection cleanup can remove at most ten eligible allocations per call,
+after capability/worker windows, without deleting retained tracking. The existing
+scheduled upload-cleanup action remains disabled in multiTenant: a durable
+cross-tenant cleanup coordinator, retained-intent lifecycle, namespace-wide
+admission, production storage evidence, event matching/restoration and usable
+deletion proofs remain production prerequisites. This foundation and the new
+submission wiring add no deployment, live document mutation or new secrets.
+
+Validation passed all backend syntax checks and 127 focused backend tests,
+including 14 new tenant-upload cases using real conditional-store code and a
+synthetic blob transport. Coverage includes 60 independent connections,
+competing reservations/attachment attempts, worker identity/readiness changes,
+source sealing, lost acknowledgements, partial returned IDs and retained replay
+protection after cleanup. This is offline evidence, not cloud-storage or live
+Workfront certification.
+
+Remaining prerequisites include supported cross-organization/admin authorization
+and Workfront ownership binding, an approved transactional/paginated registry and
+job store, production session key rotation and external-customer Web App
+certification, a supported commercial URA adapter,
+external-customer certification and lifecycle/health/rotation for the experimental automatic
+DOCU/DOCV deletion subscription provisioning. Setup instructions must
+require a Workfront administrator; onboarding may collect a canonical Workfront
+hostname and must verify the signed-in administrator's actual permissions.
+
+The confirmed readiness policy allows the first submission after authoritative
+registration checks succeed for both subscriptions and the remaining tenant
+services are ready. Delivery initially stays “unverified”; it is tracked separately
+from submission readiness as genuine Workfront notifications arrive. A quiet
+subscription does not by itself block submission. Missing/disabled subscriptions,
+lost authorization, receiver/storage failures or known coverage gaps still block.
+No manual subscription fallback or test-document mutation is introduced; a
+self-ping or registration response must never be labeled verified delivery.
+Public release remains blocked by the unfinished services above, not by the
+absence of a synthetic pre-submission delivery test.
 
 ## Prerequisites
 
@@ -206,9 +1605,416 @@ Generate a different value for the optional webhook token. Never reuse the clien
 secret as either key. Key changes invalidate existing encrypted sessions.
 
 Optional upload quotas, retention, file types and deadlines are listed in
-`.env.example` and [WORKFRONT_UPLOADS.md](WORKFRONT_UPLOADS.md). Extra local
-variables such as `SERVICE_API_KEY` or `EXPRESS_REVIEW_*` are not consumed by the
-current action code/build hook and are not required setup for this backend.
+`.env.example` and [WORKFRONT_UPLOADS.md](WORKFRONT_UPLOADS.md).
+
+#### Publisher Server-to-Server credential
+
+Use feature-neutral names for the publisher's backend OAuth Server-to-Server
+credential. Private diagnostics, maintenance and recovery actions consume these
+aliases through final Runtime default inputs; public actions use protected Runtime
+credential injection instead of public alias defaults. Setting them does
+not provision a database, move customer metadata, change individual OAuth
+authentication, or activate a Database-backed submission/webhook path.
+
+```dotenv
+ADOBE_S2S_CLIENT_ID=
+ADOBE_S2S_CLIENT_SECRET=
+ADOBE_S2S_SCOPES=
+AIO_DB_REGION=amer
+```
+
+Use the selected workspace's S2S credential with **App Builder Data Services**
+enabled. Copy its client ID, secret and complete scope list from Developer Console,
+not the Web App/SPA credentials or user-login scope list. Use the existing
+`IMS_ORG_ID` for the publisher organization; no separate feature-specific
+organization, technical-account ID or JWT private key is needed for this OAuth
+client-credentials setup. `amer` is the selected United States database region.
+Use one S2S credential per workspace; do not share MultitenantStage's credential
+with Stage or Production.
+
+`EXPRESS_REVIEW_*` and `SERVICE_API_KEY` are not consumed by the current action
+code/build hook. Existing review-prefixed S2S values may be moved to the generic
+aliases only if they belong to the selected workspace and have the required API
+access; otherwise use the newly enabled workspace credential. The old review
+variables can then be removed from local configuration. This does not enable or
+depend on native Express review synchronization.
+
+Keep all S2S configuration backend-only. Do not copy it into the Express frontend,
+public generated JSON or source control. Leave CLI-generated `AIO_*` workspace
+credentials, `OAUTH_WEB_CLIENT_ID`, `OAUTH_WEB_CLIENT_SECRET`,
+`OAUTH_SPA_CLIENT_ID`, `OAUTH_TOKEN_ENCRYPTION_KEY` and
+`WORKFRONT_OWNER_NAMESPACE` unchanged.
+
+##### CLI credential mapping
+
+The installed Database CLI and Runtime credential-injection implementation use
+`IMS_OAUTH_S2S_*`, not this application's feature-neutral aliases. Map these
+**in the command's environment**, without adding duplicate secrets to `.env`:
+
+| CLI setting | Application source |
+| --- | --- |
+| `IMS_OAUTH_S2S_CLIENT_ID` | `ADOBE_S2S_CLIENT_ID` |
+| `IMS_OAUTH_S2S_CLIENT_SECRET` | `ADOBE_S2S_CLIENT_SECRET` |
+| `IMS_OAUTH_S2S_ORG_ID` | `IMS_ORG_ID` |
+| `IMS_OAUTH_S2S_SCOPES` | JSON-encoded array from `ADOBE_S2S_SCOPES` |
+| `AIO_RUNTIME_NAMESPACE` | Generated `AIO_runtime_namespace` |
+
+For `aio app db` commands, the installed CLI also accepts the client secret as a
+JSON-encoded single-element array. For deployment/Runtime credential injection,
+use the literal client-secret string; do not inject that JSON array as the secret.
+Use a dotenv-aware Node launcher, not `source .env`, because application settings
+can contain JSON or values that are not equivalent shell syntax. Never print
+credentials, use verbose/debug output, or paste full failed activation records.
+
+Deploy only `application` with `--no-web-assets --no-publish` when working on this
+backend; this leaves the separately developed publisher administration extension
+and its web assets out of that deployment. Verify MultitenantStage and `amer`
+before provisioning. Index setup is explicit; provisioning/deployment alone does
+not migrate a connection.
+
+#### Database reliability migration: per-connection rollout
+
+New multi-tenant registrations are Database-first. After authenticated Workfront
+administrator/customer verification, `registerTenantConnection` reserves the
+immutable connection as `pending`, initializes empty Database authority and
+Files routing/inbox markers, then activates it. Missing Database credentials,
+missing indexes, changed bindings or unconfirmed storage prevent activation:
+there is no new-tenant Files fallback. Resume registration with the same reserved
+connection after resolving the failure; do not delete its partial setup.
+
+`actions/database/enrollment.js` uses one durable enrollment identity and
+conditional writes so competing/retried setup converges. Only never-active,
+empty pending connections use this path; no execution drain or history migration
+is necessary. Existing active Files connections stay on Files until explicitly
+migrated, and single-tenant behavior is unchanged.
+
+New connections still require the existing managed deletion subscription setup
+before submission. Provisioning reads a Database-fenced inbox without mutating
+the legacy inbox; webhook events are stored in Database. Registry, OAuth sessions,
+subscription configuration, routing markers and export binaries still use Files.
+Database-first registration reuses the deployed publisher credential and indexes;
+it neither provisions a separate Database per customer nor grants frontend
+Database access.
+
+Files remains the default for each connection until that exact connection
+completes the private migration protocol or new-connection initialization.
+After verified cutover, the actual public upload, approval, version/group and
+deletion-evidence routes, private upload worker and authenticated webhook use
+Database persistence. They reject an unavailable/incompatible Database rather
+than fall back to stale Files. SingleTenant and pre-cutover Files retain their
+original limits and behavior, including the old unmatched-inbox expiry.
+
+Implemented source:
+
+- Pinned `@adobe/aio-lib-db` 1.1.0 and the smaller
+  `@adobe/aio-lib-core-auth` 1.2.0 dependency rather than the entire SDK.
+  The build hook records only non-secret publisher identity, namespace, scopes
+  client-ID digest and region in an ignored action-private configuration. It rejects partial
+  S2S configuration and any configured Database region other than `amer`.
+  Without any S2S aliases the diagnostics stay unconfigured.
+- A private Node.js 22 read-only status action. It binds the credentials to the
+  configured publisher organization/client/scopes and the executing Runtime
+  namespace, passes explicit `amer`/namespace to the SDK, verifies the resulting
+  SDK binding, closes its client, and returns sanitized failures. It rejects
+  local-development and custom Database endpoint overrides. It never accepts a
+  caller's access token, exposes credentials, provisions, creates indexes,
+  mutates customer records, or marks `cutoverReady: true`.
+- Explicit `ensureIndexes(client)` / `inspectIndexes(client)` helpers in
+  `actions/database/schema.js`, **not** a deployment hook. Independently
+  addressable `tenant_{controls,intents,uploads,groups,operations,targets,events,evidence}_v1`
+  collections, plus independently stored metadata-write journals, have scoped identity indexes; intents add unique owner/submission
+  and document/version lookup indexes, events add a pending-work index, and
+  evidence adds a submission index. Readiness rejects TTL indexes, sparse/partial
+  replacements and incompatible unique/key definitions.
+- Low-level `TenantMetadataRepository` primitives, not a workflow adapter.
+  Point operations and bounded keyset pages include environment, tenant,
+  connection, organization, customer, host and owner binding. Document target
+  claims/events/write journals are connection-wide; groups/operations/intents/evidence are
+  owner-scoped. Inserts retain stable retry identities. Competing revision
+  writes use a single conditional `findOneAndUpdate`, not transactions or
+  atomic-bulk assumptions. Lost acknowledgements cannot grant a new external
+  write; unknown operations are terminal, and evidence is immutable.
+  No API deletes or age-expires durable records.
+- The existing Files intent/group/operation/target count limits are **restored
+  and unchanged before cutover**. Removing them from its same bounded monolithic
+  record would not be a Database migration.
+
+`actions/database/routing.js` checks the immutable Files cutover pointer and the
+matching verified scoped Database authority. A fenced-but-incomplete migration
+rejects new admission; no environment flag or browser field fabricates cutover.
+Public actions consume Runtime-injected S2S credentials; aliases are not public
+default inputs and caller overrides are rejected. Private maintenance/recovery
+actions use final inputs or Runtime injection. No S2S secret enters frontend JSON.
+
+##### Database-backed tenant workflow integration (offline-tested, not activated)
+
+`actions/database/workflows.js` now supplies a real
+`createDatabaseTenantWorkflowStore(config, context, { client, files, fetch, registry })`
+entrypoint. It checks all required indexes, the exact verified connection and an
+existing scoped `controls/authority` record declaring Database authority with a
+migration identity. It does **not** create that authority record or provide a
+configuration flag to fabricate cutover. Production routing selects this adapter
+only after migration. A missing/incompatible authority record fails closed, never falls back
+between stores.
+
+`createDatabaseTenantWorkflowServices(config, context, dependencies)` constructs
+that checked store and returns working `uploads`, `versioning` and
+`recoverUpload` entrypoints with the verified individual dependencies supplied
+by the backend. Neither factory is selected by an environment flag or a browser
+request.
+
+After verified cutover, routing injects this store
+into the existing `createTenantUploadService(config, context, { store, ... })`.
+The existing approval hooks (`claimApproval`/`recordApproval`), attachment service,
+private upload `runWorker`, and `createTenantVersioningService` then use Database
+point operations. This is the same guarded coordinator as the Files path, not a
+second reimplementation of provider mutations or an all-history read/edit adapter.
+
+Implemented behavior:
+
+- Each `intents` record owns one submission's durable tracking plus its temporary
+  upload metadata, allowing transfer and attachment state to change in one
+  conditional write. Submission, document/version and job lookups are indexed;
+  groups, version-operation journals and connection-wide document claims are
+  separate records. The Database adapter deliberately rejects `read()`/`edit()`
+  historical-ledger calls. Existing migrated upload IDs can be found through the
+  owner/submission index without deriving replacement IDs.
+- A bounded control record contains **only up to 50 live byte/execution quota
+  reservations**, never historical uploads, groups or evidence. Allocation and
+  execution journals persist before cross-record reservations. Retrying the
+  same original identity reconciles lost quota acknowledgements. Completed
+  transfers release execution slots; confirmed binary cleanup journals and
+  releases byte reservations without deleting durable outcomes.
+- Dispatch has its own conditional `prepared -> dispatching -> confirmed`
+  journal. A crash while still prepared can resume safely. An uncertain
+  dispatch claim/attempt cannot acquire a second dispatch authorization.
+  Tokens remain invocation-only and are not stored in Database records.
+- `recoverUpload(uploadId)` resumes reservation/release checkpoints without
+  issuing provider calls. `cleanupUploads()` inspects only the bounded live
+  reservation set and removes at most ten eligible binary allocations. Unknown
+  outcomes survive binary cleanup and block submission-identity recycling.
+- Approval binding, owner/connection checks, project/ESM checks, readiness
+  revision checks, single-worker claims and per-user/two-per-connection execution
+  admission still apply. The version coordinator journals provider confirmation
+  before enrolling its attachment; `getVersionOperation` repairs a crashed
+  enrollment/completion checkpoint without repeating DOCU/DOCV creation.
+- New writes require active canonical and Database connection state. Existing
+  outcome checkpoints can continue while the exact same connection is draining
+  or suspended; purged/replaced bindings fail closed. Each domain mutation first
+  registers a bounded writer permit, stores its independently addressable journal,
+  and atomically advances the permit before dispatch. Recovery can reapply only
+  the same conditional metadata write, never a provider request. Preparing permits
+  can be fenced after the execution window; their late producer cannot advance.
+  Existing publisher offboarding suspends canonical admission, fences Database
+  authority, cancels unclaimed queued work and counts retained work/events through
+  scoped queries. Unknown outcomes, proofs and data are not erased; existing remote
+  cleanup authorization/retention blockers and `readyForRemoval:false` remain.
+
+Offline tests exercise 260 complete prepare/transfer/attach/cleanup lifecycles
+and their retained version operations, 55 groups, competing writers, quota
+reservations, dispatch and provider acknowledgement loss, restart recovery,
+DOCV/recall, approval ownership and in-flight completion during suspension.
+Public-route tests additionally exercise 260 prepare/cleanup lifecycles, 55 group
+saves and real approval/evidence routing after cutover. Crash/migration/offboarding
+tests cover absent/lost metadata acknowledgements, final pointer races, expired
+Files inbox preservation, authenticated ingress, a 366-day outage, exact DOCV and
+multi-version DOCU matching, late enrollment and bounded 50-event fanout.
+
+##### Durable deletion processing
+
+Accepted Database events have **no TTL**. Authenticated deliveries persist before
+the webhook acknowledges, with a 3.5-second whole-ingress acknowledgement deadline. A bounded
+multi-event delivery is one small durable job; private processing expands it into
+independent event jobs, avoiding fifty sequential writes on ingress. Retries use
+stable identities. `database-delete-worker` privately processes an exact scoped
+job; `database-recovery-sweep` runs every minute and scans bounded pending/expired
+leases plus attachment-matching outboxes. Neither requires Workfront credentials,
+an IMS user session, browser activity or a publisher-admin login.
+The sweep also uses an indexed, bounded writer-recovery scan, including connections
+with no event/outbox records; an abandoned upload admission does not require a
+browser/admin session to release its fenced metadata permit.
+
+The same private timer now cleans abandoned Database staging: its indexed scan
+selects at most 25 connections with live reservations and inspects at most ten
+reservation slots per connection. A persisted cursor rotates slots across owners;
+owners come only from verified, scoped reservation metadata, never action inputs.
+Admitted passes advance the cursor/schedule before binary I/O, and binding failures receive
+independent durable backoff, so an unavailable first page cannot starve another
+connection. This never scans historical intents or requires a user/Workfront grant.
+Suspended connections defer staging cleanup without changing event pause counts.
+
+Cleanup preserves capability expiry, active-worker/unknown-outcome safety windows,
+attachment-use fences and terminal retention. The conditional deletion claim
+rechecks capability/state timestamps against concurrent refresh or dispatch.
+Partial Files deletion is safely retried: both exact staging/sealed objects must
+be confirmed absent before releasing the reservation and byte quota. Durable
+intent identities, unknown outcomes, attachment tracking, groups and proofs remain.
+Monitor `cleanupConnectionsPending`, `cleanupInspected`, `cleanupPaused`,
+`stagingDeleted`, `stagingFailed`, `reservationsReleased` and `reservedBytesReleased`.
+Explicit index setup includes `staging_cleanup_v1`; run the private schema operation
+when installing these source changes. Pre-cutover Files and singleTenant cleanup
+remain unchanged.
+
+Matching commits immutable evidence and the scoped intent proof before completing
+the event job. Matching and enrollment wake compare full event seconds/nanoseconds
+against millisecond attachment time: an earlier same-second deletion cannot
+invalidate a restored attachment. Failed jobs back off and quarantine after ten processing failures;
+the private operator can explicitly retry them. An unmatched successful scan may
+classify an event unrelated after its enrollment grace, then retains it for another
+24 hours. Each sweep conditionally disposes at most 25 eligible unrelated records,
+using an indexed enrollment recheck and a short attachment-enrollment fence.
+Concurrent wake/reclassification wins through revision checks. An unconfirmed
+delete retains its fence; recovery invalidates the old delete revision before
+releasing admission. Confirmed provider/other metadata checkpoints remain writable.
+Completed event-write journals redact their redundant notification payloads;
+bounded sweep recovery also redacts orphaned completed journals. No TTL applies
+to pending, processing, quarantined or matched events, durable tracking or proofs.
+Later attachment enrollment wakes unrelated records within retention. Outage age does not silently expire
+pending work. Suspended connections pause jobs; their retained outboxes/jobs are
+rescheduled without blocking active connections. Pre-processing binding failures
+receive conditional scheduling-only backoff and quarantine after ten failures,
+without altering the accepted event or its provider outcome. Sorting by retry
+schedule prevents a failing first page from starving other tenants. Monitor
+`admissionQuarantined`, `journalQuarantined`, `schedulingFailed` and `failureCodes`;
+explicit scoped retry preserves the original acceptance identity.
+Evidence continues to report
+`automaticCleanup:false` and `restorationStatus:'unverified'`: historical deletion
+does not prove current nonexistence or authorize receipt/metadata cleanup.
+
+Release prerequisites, in order:
+
+1. An authorized operator must verify the selected workspace's App Builder Data
+   Services entitlement, refreshed S2S scope grant and provisioned Database in
+   `amer`. No provisioning/deployment/live Database write was performed for this
+   change. Provisioning is not automatic in the manifest.
+2. Review and explicitly run index setup in an authorized isolated maintenance
+   context. Index setup is a write and is not exposed by `database-status`.
+   The private status action can inspect indexes after an operator-controlled
+   deployment, but successful status does **not** certify migration readiness.
+3. Perform an isolated live SDK smoke test: validate index response shapes,
+   unique owner/submission collisions, conditional-update return shapes,
+   competing writers, lost acknowledgements and bounded cursors. Offline mocks
+   and import/syntax checks are not a live Database compatibility claim.
+4. Verify deployed Runtime credential injection, private action authorization,
+   scheduler delivery and webhook acknowledgement latency in that isolated
+   workspace. Deploying the backend `.env` alone does not deploy these source
+   changes, provision Database, create indexes or cut over a connection.
+5. Migrate an explicitly selected active connection using the private protocol
+   below. Preserve provider bindings and unresolved outcomes. No flag toggle or
+   stale Files fallback is a safe rollback after new Database writes.
+
+##### Explicit operator protocol
+
+Use an authorized Runtime operator, not a new administration UI. Invoke
+`expressuraproxy/database-maintenance` privately with JSON-equivalent inputs:
+
+Before fencing customer data, invoke `{ "operation": "probe" }`. It verifies
+actual SDK insert acknowledgements, unique indexes, competing conditional claims,
+stale revisions, exact and absent-record reads, and bounded cursors using temporary records in
+`express_ura_sdk_probe_v1`, then removes those records. Any verification or cleanup
+failure stops the protocol; no customer records are used by this probe.
+Single-record reads use a bounded `find` cursor: the live Database service can
+report an unsuccessful HTTP 200 response for a missing `findOne` result instead
+of returning `null`. Cursor failures and invalid response shapes remain errors;
+only a verified empty result is treated as absence.
+The SDK also retains 64-bit BSON integers as `Long` instances (which appear as
+`{low,high,unsigned}` in JSON diagnostics). Read and conditional-update results
+normalize these with the official BSON library before validating timestamps and
+record digests. Unsafe integers are rejected rather than rounded; ordinary JSON
+objects with similar field names remain unchanged. The probe checks zero/false/empty values and a real millisecond
+timestamp through reads, conditional claims and cursors.
+Migration steps default to 50 records. If supplying `limit`, use a JSON number
+from 1 through 100; the Runtime CLI's `--param limit 50` supplies a string, so
+omit that flag to use the default. Invalid limits are input errors, not evidence
+that the frozen snapshot changed.
+For read-only connection discovery, invoke `operation:"connection"` with the
+customer's exact `organizationId` and canonical `host`. It verifies the active
+registry binding and returns its IDs, migration marker and in-flight count
+without fencing or changing customer records. Do not fence during active uploads.
+
+1. `{ "operation": "schema" }` explicitly creates/verifies indexes. This is a
+   Database write, never a deploy hook. Read-only `database-status` does not do it.
+2. Choose one UUID `migrationId` and the exact `organizationId`, `tenantId`,
+   `connectionId` from the existing registry. Keep all four unchanged on retries.
+   Invoke `operation:"begin"` with those fields. It conditionally fences the
+   legacy Files ledger and inbox; new requests/notifications must retry.
+3. Wait the full twelve-minute pre-migration Runtime execution window.
+   Invoke `operation:"step"` with those same fields and optional `limit` (1–100;
+   default 50), repeatedly until `state:"complete"`. `operation:"status"` with the
+   same identity is read-only. Do not restart using a different migration UUID.
+4. Each step validates the frozen snapshot/ETags, imports bounded independent
+   records idempotently and checkpoints progress. It preserves upload IDs,
+   scopes, version/group/target claims and physically present expired inbox
+   entries. Queued/uploading transfers become conservative unknown outcomes,
+   never automatic provider replays. Final count/digest/index/source verification
+   precedes authority activation and an ETag-conditional Files pointer commit.
+   Lost activation/pointer acknowledgements resume safely. A changed source or
+   conflicting import keeps the connection fenced for explicit reconciliation;
+   never delete imported data or manufacture an authority marker to bypass it.
+5. Confirm public route behavior and unattended sweep in the isolated connection
+   before repeating for another connection. Monitor private sweep aggregate
+   `pending`, `quarantined`, `failed` and recovery counts; verify Runtime rules.
+
+After cutover, private maintenance accepts `operation:"backlog"` or
+`operation:"recoverWriters"` with the exact organization/tenant/connection (no
+migration ID). `operation:"retry"` additionally requires the retained quarantined
+`jobKey`; it requeues rather than erases the original accepted job. The private
+`database-delete-worker` accepts `operation:"process"` with that same exact
+connection and job key. All failures are sanitized; accepted records remain.
+
+Keep existing staging binaries, encrypted sessions and tenant/subscription
+registry in Files. Old inbox events already physically pruned before fencing
+cannot be reconstructed. Observe Workfront delivery/retry health during the
+planned fence; unacknowledged remote notifications are not a complete-coverage
+claim. Entitlement/provisioning, live SDK compatibility, deployed injection and
+latency, rule operation and isolated cutover evidence are still operator gates,
+not completed or certified by offline tests.
+
+**Remote-request outcome caveat:** installed `aio-lib-core-auth` 1.2.0 has no
+AbortSignal parameter for cold token generation, and `aio-lib-db` 1.1.0 exposes no
+supported AbortSignal on connect/CRUD/close. SDK initialization uses the supported
+`{token, region:"amer", ow:{namespace}}` contract. The handler returns a bounded
+retryable failure, cancels supported Files fetches, and checks cancellation after
+setup and before every subsequent Database operation. Offline stalled-token,
+Files, late-insert and stalled-close tests verify the actual ingress contract:
+no success acknowledgement before durable commit; no delayed application
+callbacks starting subsequent metadata writes or processing; and a 3.5-second
+retryable response even while connection close is unresolved.
+
+An already-received remote insert can commit after a 503, just as a Files PUT
+can. This is ordinary distributed outcome uncertainty, not a requirement to
+cancel or roll back the server's accepted request. The late-commit/duplicate-retry
+test verifies that the same authenticated notification converges on one stable
+event identity, recovery finishes the original writer journal, and private
+processing commits one immutable proof. Repeated retries preserve the accepted
+timestamp and completed outcome. Strict server-side quiescence is not required
+and unsupported remote cancellation is not, by itself, a cutover blocker.
+Isolated live latency, SDK response/conditional-write contracts and Runtime
+deadline/credential/scheduler behavior still require verification before
+activation. No global transport patch or detached event processor is used.
+Connection-close failures are sanitized errors, including an additive cleanup
+warning on a primary failure.
+
+Offline checks (Node 22; none runs the build hook):
+
+```sh
+node --test test/database*.test.js test/tenant-uploads.test.js test/tenant-subscriptions.test.js test/tenancy.test.js
+npm run check:database
+```
+
+The installed Database SDK loads `dotenv/config` at import time and may prefer a
+manifest region over its explicit init option. Keep SDK imports lazy inside the
+private Runtime connector; do not casually import it from local scripts that
+could load private environment files. The connector checks the effective SDK
+region before connecting. The application build hook itself loads `.env`, so
+an ordinary `aio app build` is not a no-private-config offline validation step.
+
+Contract references:
+[Database/authentication](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/storage/database),
+[Runtime operations](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/storage/db-runtime-actions),
+[compatibility limits](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/storage/db-mongo-compatibility),
+[index setup](https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/storage/db-post-deploy-setup),
+and [SDK source](https://github.com/adobe/aio-lib-db).
 
 The pre-build hook validates public configuration and generates ignored JSON
 bundled into the actions. Missing/invalid host, organization, either client ID,
@@ -552,6 +2358,74 @@ The separate `expressuraproxy/oauth-session` raw web action uses the confidentia
 Web App client configured by `OAUTH_WEB_CLIENT_ID`, not the SPA client.
 The existing `oauth-code-exchange` action and independent Workfront/approval
 authentication remain unchanged. Runtime is **`nodejs:22`**.
+The exchange/resume/disconnect contract below describes `singleTenant`.
+The separate tenant operations are documented immediately below.
+
+### Experimental tenant-bound remembered sessions
+
+In `multiTenant`, the same action accepts only these distinct operations
+(plus credential-free preflight):
+
+```json
+{"operation":"exchangeTenant","host":"company.my.workfront.adobe.com","code":"<one-time-code>","codeVerifier":"<PKCE-verifier>","redirectUri":"https://express.adobe.com/static/oauth-redirect.html"}
+{"operation":"resumeTenant","host":"company.my.workfront.adobe.com","sessionId":"<opaque-capability>"}
+{"operation":"disconnectTenant","host":"company.my.workfront.adobe.com","sessionId":"<opaque-capability>"}
+```
+
+Legacy operations are rejected in multiTenant; tenant operations are rejected
+in singleTenant. The confidential Web App client, fixed scopes/IMS endpoints,
+final secret defaults and exact origin restrictions are unchanged. No caller
+can supply the organization, customer, subject, tenant/connection IDs or secrets.
+
+Exchange validates the returned token against this deployment's Web App client
+and authoritative UserInfo subject, then reuses the same fixed Workfront
+currentCustomer/session reads as registered-user connection. The user's own
+grant must match an active immutable registry binding; system-administrator
+rights are not required and no administrator grant is used. Responses add
+`connection` containing the existing sanitized registered-tenant descriptor;
+`connection.submission.allowed` remains false.
+
+Each encrypted v2 record authenticates its version, opaque-capability digest,
+state, expiry, user ownership digest, immutable tenant/customer/organization/host
+binding and key identifier. Its origin/client/environment binding is checked
+before decryption. Files point records live under
+`oauth-session/v2/<environment-hash>/`, separate from legacy `oauth-session/v1/`.
+No global index or cross-record transaction is added. Existing conditional
+single-writer refresh claims, terminal unknown grants, durable commit before
+return, concurrent disconnect protection and absolute 30-day expiry are reused.
+
+Even a cached-token resume revalidates the individual's current Workfront access
+and active registry binding before returning access. Rotation checks registration
+before spending the grant and revalidates the fresh identity afterward. Replaced
+connections, wrong users/customers/hosts, suspension and unavailable verification
+cannot yield a connected response. Disconnect can revoke a matching saved session
+even after the registered organization is suspended; it does not disconnect the
+organization, remove subscriptions, revoke Adobe consent or delete content.
+
+The private existing cleanup action now processes only this environment's v2
+records in multiTenant, retaining exhaustive hash-directory subdivision and
+conditional expiry/abandoned-refresh removal. It never cleans legacy records or
+another environment. This is provisional reuse of the bounded session store,
+not production retention/capacity approval for all tenant data. The key identifier
+versions the authenticated envelope, not a rotation keyring: changing the key
+requires fresh sign-in. Managed key rotation remains a production gate.
+
+The panel exposes opt-in remembered registered-user access and explicit
+previous-account confirmation before resume. It never auto-activates that account
+on reload. Only the opaque capability and connection metadata are saved in
+workspace/client/host-qualified browser storage; access tokens remain in memory
+and refresh tokens stay encrypted server-side. The existing short-lived token
+exposure to panel proxy requests is retained, not replaced with server-only
+credential resolution.
+Deploy **oauth-session** and **oauth-session-cleanup**, rebuild/reload the frontend
+and test ordinary-user exchange, close/reopen/explicit resume, project search and
+disconnect. No new secrets or Runtime actions are needed. External-customer
+OAuth certification and live refresh/retention validation remain outstanding.
+The publisher has confirmed ordinary-user sign-in, project search, explicit
+resume after reopening and disconnect for the current registered connection;
+that confirmation is not evidence of long-lived refresh certification.
+
+### Single-tenant configuration and contract
 
 Configure these values manually in this backend's ignored `.env`:
 
@@ -727,8 +2601,8 @@ exact hosted add-on iframe origin once known, separated by a comma. No wildcard,
 null, parent Express origin, paths, credentials or trailing slashes are allowed.
 Changing configuration requires rebuilding and redeploying. API versions must
 be explicit numeric versions such as `21.0`; none is selected automatically.
-The add-on's dedicated `searchEsmProjects` operation is the sole exception: it
-uses the fixed v22.0 project endpoint to read ESM storage metadata. Generic
+The add-on's dedicated `searchEsmProjects` operation and tenant attachment's
+fixed project-access preflight use v22.0 to read ESM storage metadata. Generic
 `apiRequest`, uploads and versioning retain the configured API version.
 Requests without `Origin` are supported for authenticated server/CLI callers.
 Every response includes a server-generated UUID `requestId` and `Vary: Origin`.

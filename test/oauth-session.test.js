@@ -17,7 +17,7 @@ const config = {
 const defaults = { OAUTH_WEB_CLIENT_SECRET: 'synthetic-client-secret', OAUTH_TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32) }
 const exchange = { operation: 'exchange', code: 'synthetic-code', codeVerifier: 'v'.repeat(43), redirectUri: 'https://express.adobe.com/static/oauth-redirect.html' }
 const token = { access_token: 'synthetic-access', refresh_token: 'synthetic-refresh', token_type: 'Bearer', expires_in: 3600, scope: SCOPES.join(' ') }
-const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 const copy = value => JSON.parse(JSON.stringify(value))
 const deferred = () => {
   let resolve
@@ -53,6 +53,7 @@ function harness (options = {}) {
   const logs = []
   const authCalls = []
   const action = createAction(options.config ?? config, {
+    ...options.dependencies,
     store, now: () => timestamp,
     validateInvocation: async headers => { authCalls.push(headers); await options.authenticate?.(headers) },
     verifiedOwner: async headers => headers.authorization === 'Bearer express-user-b' || headers.authorization === 'Bearer wrong-user-token' ? 'user-b' : 'user-a',
@@ -69,6 +70,257 @@ function harness (options = {}) {
       return response.body.data
     } }
 }
+
+function tenantHarness (options = {}) {
+    const connection = {
+      tenantId: 'tenant-synthetic-aaaaaaaa', connectionId: 'connection-synthetic-aaaaaaaa',
+      organizationId: ORG, customerId: 'c'.repeat(32), host: config.host, state: 'active'
+    }
+    const checks = []
+    const h = harness({
+      ...options, config: { ...config, serviceMode: 'multiTenant', ...options.config },
+      dependencies: {
+        findActiveConnection: async () => connection,
+        identityServices: headers => ({
+          verifyIndividual: async () => {
+            checks.push(headers.authorization)
+            return { subject: headers.authorization === 'Bearer wrong-user-token' ? 'user-b' : 'user-a' }
+          },
+          readCurrentCustomer: async () => [{ ID: connection.customerId, imsOrgID: ORG }],
+          readWorkfrontSession: async () => ({ customerID: connection.customerId, userID: 'd'.repeat(32), isAdmin: false })
+        }),
+        ...options.dependencies
+      }
+    })
+    return {
+      ...h, connection, checks,
+      start: async () => {
+        const response = await h.action(params({ ...exchange, operation: 'exchangeTenant', host: config.host }))
+        assert.equal(response.statusCode, 200, JSON.stringify(response.body))
+        return response.body.data
+      }
+    }
+}
+
+test('tenant exchange binds an ordinary user to the registered customer and revalidates even a cached access token', async () => {
+    const h = tenantHarness()
+    const first = await h.start()
+    assert.equal(first.connection.imsOrgId, ORG)
+    assert.equal(first.connection.workfrontHost, config.host)
+    assert.equal(first.connection.submission.allowed, false)
+    const record = h.store.records.get(hash(first.sessionId)).data
+    assert.equal(record.version, 2)
+    assert.equal(record.tenant.connectionId, h.connection.connectionId)
+    assert.match(record.keyId, /^[a-f0-9]{16}$/)
+    assert.ok(!JSON.stringify(record).includes(token.refresh_token))
+    const resumed = await h.action(params({ operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }))
+    assert.deepEqual(resumed.body.data, first)
+    assert.equal(h.checks.length, 2)
+    assert.equal(h.calls.length, 1)
+    h.connection.state = 'suspended'
+    assert.equal((await h.action(params({ operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }))).body.error.code,
+      'TENANT_CONNECTION_INVALID')
+    assert.equal(h.calls.length, 1)
+    assert.deepEqual((await h.action(params({ operation: 'disconnectTenant', sessionId: first.sessionId, host: config.host }))).body.data,
+      { disconnected: true })
+})
+
+test('a suspended tenant cannot return a cached grant or persist a completed refresh as an active session', async () => {
+  const cached = tenantHarness()
+  const original = await cached.start()
+  cached.connection.state = 'suspended'
+  const denied = await cached.action(params({ operation: 'resumeTenant', sessionId: original.sessionId, host: config.host }))
+  assert.ok(denied.statusCode >= 400)
+  assert.equal(denied.body.data, undefined)
+  assert.equal(cached.calls.length, 1)
+
+  const sent = deferred()
+  const finish = deferred()
+  const refreshing = tenantHarness({ reply: async (url, request, count) => {
+    if (count === 1) return json(token)
+    sent.resolve()
+    await finish.promise
+    return json({ ...token, access_token: 'fresh-after-fence', refresh_token: 'rotated-after-fence' })
+  } })
+  const first = await refreshing.start()
+  refreshing.advance(3600 * 1000)
+  const pending = refreshing.action(params({ operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }))
+  await sent.promise
+  refreshing.connection.state = 'suspended'
+  finish.resolve()
+  const result = await pending
+  assert.ok(result.statusCode >= 400)
+  assert.equal(result.body.data, undefined)
+  assert.equal(refreshing.store.records.get(hash(first.sessionId)).data.state, 'revoked')
+  assert.equal(refreshing.calls.length, 2)
+})
+
+test('one publisher keeps two customer sessions independent without a configured-host or administrator fallback', async () => {
+  const secondHost = 'second.my.workfront.adobe.com'
+  const otherOrg = '000000000000000000000002@AdobeOrg'
+  const connections = new Map([
+      [ORG, { organizationId: ORG, customerId: 'c'.repeat(32), host: config.host,
+        tenantId: 'tenant-synthetic-aaaaaaaa', connectionId: 'connection-synthetic-aaaaaaaa', state: 'active' }],
+      [otherOrg, { organizationId: otherOrg, customerId: 'e'.repeat(32), host: secondHost,
+        tenantId: 'tenant-synthetic-bbbbbbbb', connectionId: 'connection-synthetic-bbbbbbbb', state: 'active' }]
+  ])
+  const h = tenantHarness({
+      reply: (url, request) => json({ ...token, access_token:
+        new URLSearchParams(request.body).get('code') === 'other-code' ? 'other-user-access' : token.access_token }),
+      dependencies: {
+        findActiveConnection: async org => connections.get(org),
+        identityServices: headers => {
+          const other = headers.authorization === 'Bearer other-user-access'
+          const connection = connections.get(other ? otherOrg : ORG)
+          return {
+            verifyIndividual: async () => ({ subject: other ? 'user-b' : 'user-a' }),
+            readCurrentCustomer: async host => {
+              assert.equal(host, connection.host)
+              return [{ ID: connection.customerId, imsOrgID: connection.organizationId }]
+            },
+            readWorkfrontSession: async () => ({ customerID: connection.customerId, userID: 'd'.repeat(32), isAdmin: false })
+          }
+        }
+      }
+  })
+  const first = await h.start()
+  const second = await h.action(params({ ...exchange, code: 'other-code', operation: 'exchangeTenant', host: secondHost }))
+  assert.equal(second.statusCode, 200)
+  assert.equal(second.body.data.connection.imsOrgId, otherOrg)
+  assert.notEqual(h.store.records.get(hash(first.sessionId)).data.owner,
+      h.store.records.get(hash(second.body.data.sessionId)).data.owner)
+  assert.equal((await h.action(params({ operation: 'resumeTenant', sessionId: first.sessionId, host: secondHost }))).body.error.code,
+      'SESSION_BINDING_MISMATCH')
+  await h.action(params({ operation: 'disconnectTenant', sessionId: first.sessionId, host: config.host }))
+  assert.equal((await h.action(params({ operation: 'resumeTenant', sessionId: second.body.data.sessionId, host: secondHost }))).statusCode, 200)
+  assert.equal(h.calls.length, 2)
+})
+
+test('tenant sessions reject host, origin, environment, client, key, legacy-record and ciphertext-binding substitution', async () => {
+    for (const change of ['host', 'origin', 'environment', 'client', 'key', 'legacy', 'tenant', 'keyId']) {
+      const h = tenantHarness()
+      const first = await h.start()
+      const input = { operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }
+      let action = h.action
+      const headers = {}
+      const extra = {}
+      if (change === 'host') input.host = 'other.my.workfront.adobe.com'
+      if (change === 'origin') headers.origin = config.origins[1]
+      if (change === 'environment' || change === 'client') {
+        action = tenantHarness({ store: h.store, config: change === 'environment'
+          ? { ownerNamespace: 'other-environment' } : { clientId: 'another-web-client' } }).action
+      }
+      if (change === 'key') extra.OAUTH_TOKEN_ENCRYPTION_KEY = 'cd'.repeat(32)
+      const record = h.store.records.get(hash(first.sessionId)).data
+      if (change === 'legacy') delete record.version
+      if (change === 'tenant') record.tenant.tenantId = 'another-tenant-aaaaaaaa'
+      if (change === 'keyId') record.keyId = '0'.repeat(16)
+      const denied = await action(params(input, headers, extra))
+      assert.ok([401, 403].includes(denied.statusCode), change)
+      assert.ok(!JSON.stringify(denied.body).includes(token.access_token))
+      assert.equal(h.calls.length, 1)
+    }
+})
+
+test('replaced tenant connections cannot spend a refresh grant or return cached access', async () => {
+    for (const expired of [false, true]) {
+      const h = tenantHarness()
+      const first = await h.start()
+      if (expired) h.advance(3600 * 1000)
+      h.connection.connectionId = 'replacement-connection-aaaa'
+      const result = await h.action(params({ operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }))
+      assert.equal(result.statusCode, 403)
+      assert.equal(h.calls.length, 1)
+    }
+})
+
+test('tenant refresh preserves the immutable binding and is terminal on an identity change or unknown grant outcome', async () => {
+    for (const outcome of ['success', 'wrong-user', 'unknown']) {
+      const h = tenantHarness({ reply: (url, request, count) => {
+        if (count === 1) return json(token)
+        if (outcome === 'unknown') throw new TypeError('synthetic transport loss')
+        return json({ ...token, access_token: outcome === 'wrong-user' ? 'wrong-user-token' : 'fresh-user-token' })
+      } })
+      const first = await h.start()
+      h.advance(3600 * 1000)
+      const input = params({ operation: 'resumeTenant', sessionId: first.sessionId, host: config.host })
+      const result = await h.action(input)
+      if (outcome === 'success') {
+        assert.equal(result.body.data.access_token, 'fresh-user-token')
+        assert.deepEqual(result.body.data.connection, first.connection)
+      } else {
+        assert.equal(result.body.error.code, outcome === 'unknown' ? 'OAUTH_OUTCOME_UNKNOWN' : 'SESSION_IDENTITY_MISMATCH')
+        assert.equal((await h.action(input)).body.error.code, 'SESSION_INVALID')
+      }
+      assert.equal(h.calls.length, 2)
+    }
+})
+
+test('tenant refresh claims exclude another action and disconnect wins over a rotating grant', async () => {
+    const sent = deferred()
+    const finish = deferred()
+    const h = tenantHarness({ reply: async (url, request, count) => {
+      if (count === 1) return json(token)
+      sent.resolve()
+      await finish.promise
+      return json(token)
+    } })
+    const first = await h.start()
+    h.advance(3600 * 1000)
+    const input = { operation: 'resumeTenant', sessionId: first.sessionId, host: config.host }
+    const refreshing = h.action(params(input))
+    await sent.promise
+    assert.equal((await h.action(params(input))).body.error.code, 'SESSION_BUSY')
+    assert.equal(h.store.records.get(hash(first.sessionId)).data.version, 2)
+    assert.ok(!JSON.stringify([...h.store.records]).includes(token.refresh_token))
+    assert.equal((await h.action(params({ ...input, operation: 'disconnectTenant' }))).statusCode, 200)
+    finish.resolve()
+    assert.equal((await refreshing).body.error.code, 'SESSION_INVALID')
+    assert.equal(h.calls.length, 2)
+})
+
+test('tenant session input cannot override the registered organization, client, user or destination', async () => {
+    const h = tenantHarness()
+    for (const extra of [{ organizationId: ORG }, { tenantId: 'another-tenant' }, { userId: 'someone' },
+      { clientId: 'different-client' }, { host: 'https://other.example' }, { host: 'localhost' }]) {
+      const result = await h.action(params({ ...exchange, operation: 'exchangeTenant', host: config.host, ...extra }))
+      assert.equal(result.body.error.code, 'INVALID_INPUT')
+    }
+    assert.equal((await h.action(params(exchange))).body.error.code, 'TENANT_SESSION_UNAVAILABLE')
+    assert.equal((await harness().action(params({ ...exchange, operation: 'exchangeTenant', host: config.host }))).body.error.code,
+      'TENANT_SESSION_UNAVAILABLE')
+    assert.equal(h.calls.length, 0)
+})
+
+test('default tenant session verification validates the Web App grant and uses only fixed same-grant Workfront reads', async () => {
+    const accessToken = 'header.' + Buffer.from(JSON.stringify({
+      client_id: config.clientId, type: 'access_token', scope: SCOPES.join(',')
+    })).toString('base64url') + '.signature'
+    const h = tenantHarness({
+      dependencies: { identityServices: undefined },
+      reply: (url, request) => {
+        const parsed = new URL(url)
+        if (parsed.pathname === '/ims/token/v3') return json({ ...token, access_token: accessToken })
+        assert.equal(request.headers.Authorization, `Bearer ${accessToken}`)
+        assert.equal(request.redirect, 'manual')
+        assert.equal(request.credentials, 'omit')
+        if (parsed.pathname === '/ims/validate_token/v1') {
+          assert.equal(new URLSearchParams(request.body).get('client_id'), config.clientId)
+          return json({ valid: true })
+        }
+        if (parsed.pathname === '/ims/userinfo/v2') return json({ sub: 'synthetic-user' })
+        assert.equal(parsed.hostname, config.host)
+        if (parsed.pathname === '/attask/api/unsupported/cust/currentCustomer') return json({ data: [{ ID: 'c'.repeat(32), imsOrgID: ORG }] })
+        assert.equal(parsed.pathname, '/attask/api/v21.0/session')
+        return json({ data: { customerID: 'c'.repeat(32), userID: 'd'.repeat(32), isAdmin: false } })
+      }
+    })
+    await h.start()
+    assert.equal(h.calls.length, 5)
+    for (const privateValue of [accessToken, token.refresh_token, 'synthetic-user']) {
+      assert.ok(!JSON.stringify(h.logs).includes(privateValue))
+    }
+})
 
 test('exchange encrypts all credentials at rest and returns only the stable opaque session plus access token', async () => {
   const h = harness()
@@ -437,6 +689,26 @@ test('cleanup subdivides full SDK listing pages instead of silently abandoning l
   assert.deepEqual(deleted, [['a'.repeat(64), '"1"']])
 })
 
+test('tenant storage and retention use only the selected environment v2 prefix, never legacy or another environment', async () => {
+  const prefix = `oauth-session/v2/${hash(config.ownerNamespace)}/`
+  const listed = []
+  const store = new SessionStore({ list: async value => {
+    listed.push(value)
+    return [
+      { name: store.key('a'.repeat(64)) },
+      { name: new SessionStore({}).key('b'.repeat(64)) },
+      { name: `oauth-session/v2/${'c'.repeat(64)}/${'d/'.repeat(63)}d.json` }
+    ]
+  } }, undefined, prefix)
+  const removed = []
+  store.get = async () => ({ data: { expiresAt: 50, state: 'active' }, etag: '"1"' })
+  store.remove = async id => { removed.push(id) }
+  const result = await createCleanup({ ...config, serviceMode: 'multiTenant' }, { store, now: () => 100 })()
+  assert.equal(result.data.removed, 1)
+  assert.deepEqual(listed, [prefix])
+  assert.deepEqual(removed, ['a'.repeat(64)])
+})
+
 test('deployment protects environment-referenced secret defaults and never bundles them in public config', () => {
   const manifest = fs.readFileSync(path.join(__dirname, '../app.config.yaml'), 'utf8')
   const action = manifest.split('          oauth-session:\n')[1].split('          oauth-session-cleanup:\n')[0]
@@ -448,6 +720,6 @@ test('deployment protects environment-referenced secret defaults and never bundl
   const generated = path.join(__dirname, '../actions/oauth-session/config.json')
   if (fs.existsSync(generated)) {
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(generated, 'utf8'))).sort(),
-      ['clientId', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'timeout'])
+      ['clientId', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'serviceMode', 'timeout'])
   }
 })

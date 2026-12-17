@@ -2,20 +2,35 @@
   "name": "expressuraproxy",
   "version": "0.0.1",
   "private": true,
-  "description": "Headless Adobe App Builder application for Express URA Proxy.",
+  "description": "Adobe App Builder backend and publisher Experience Shell administration application.",
   "license": "UNLICENSED",
   "engines": {
     "node": ">=22 <23"
   },
   "scripts": {
-    "precheck": "node --check actions/workfront-proxy/versioning.js && node --check test/versioning.test.js",
+    "precheck": "node --check actions/workfront-proxy/tenant-storage.js && node --check actions/workfront-proxy/tenant-uploads.js && node --check test/tenant-uploads.test.js && node --check actions/tenant-subscriptions.js && node --check actions/workfront-deletions/tenant.js && node --check test/tenant-subscriptions.test.js && node --check actions/tenant-identity.js && node --check actions/workfront-proxy/tenant-setup.js && node --check test/tenant-setup.test.js && node --check scripts/use-workspace.js && node --check test/workspace-config.test.js && node --check actions/workfront-proxy/diagnostics.js && node --check test/sign-in-diagnostics.test.js && node --check actions/tenant-registry.js && node --check test/tenant-registry.test.js && node --check actions/tenancy.js && node --check test/tenancy.test.js && node --check actions/workfront-proxy/versioning.js && node --check test/versioning.test.js",
     "check": "node --check actions/oauth-session/index.js && node --check actions/oauth-session/session.js && node --check actions/oauth-session/storage.js && node --check actions/oauth-session/cleanup.js && node --check test/oauth-session.test.js && node --check actions/oauth-code-exchange/index.js && node --check actions/approval-proxy/index.js && node --check actions/approval-proxy/validation.js && node --check actions/approval-proxy/authentication.js && node --check actions/approval-proxy/transport.js && node --check actions/workfront-proxy/index.js && node --check actions/workfront-proxy/validation.js && node --check actions/workfront-proxy/identity.js && node --check actions/workfront-proxy/storage.js && node --check actions/workfront-proxy/uploads.js && node --check actions/workfront-proxy/worker.js && node --check actions/workfront-proxy/cleanup.js && node --check actions/workfront-deletions/index.js && node --check actions/workfront-deletions/validation.js && node --check actions/workfront-deletions/storage.js && node --check scripts/configure-action.js && node --check test/oauth-code-exchange.test.js && node --check test/approval-proxy.test.js && node --check test/workfront-proxy.test.js && node --check test/workfront-uploads.test.js && node --check test/workfront-deletions.test.js",
+    "postcheck": "node --check actions/tenant-readiness.js && node --check actions/workfront-deletions/processing.js && node --check actions/workfront-proxy/tenant-versioning.js && npm run check:admin && npm run check:database && npm run check:deletion",
+    "check:deletion": "for file in actions/tenant-deletion*.js test/tenant-deletion.test.js test/helpers/tenant-deletion.js; do node --check \"$file\" || exit; done",
     "test": "node --test test/*.test.js",
+    "test:admin": "node --test test/publisher-admin.test.js test/publisher-admin-ui.test.js test/tenant-registry.test.js test/configuration.test.js",
+    "check:admin": "node --check actions/tenant-offboarding.js && node --check actions/publisher-admin/index.js && node --check actions/publisher-admin/configuration.js && node --check actions/publisher-admin/customers.js && node --check scripts/build-admin-web.js && node --check src/dx-excshell-1/web-src/src/index.js && node --check src/dx-excshell-1/web-src/src/shell.js && node --check src/dx-excshell-1/web-src/src/session.js",
+    "check:database": "for file in actions/database/*.js test/database*.test.js test/helpers/database*.js; do node --check \"$file\" || exit; done",
     "build": "aio app build",
-    "deploy": "aio app deploy"
+    "deploy": "aio app deploy",
+    "workspace:use": "node scripts/use-workspace.js"
   },
   "dependencies": {
+    "@adobe/aio-lib-core-auth": "1.2.0",
+    "@adobe/aio-lib-db": "1.1.0",
+    "@adobe/aio-lib-core-tvm": "4.0.3",
+    "@adobe/exc-app": "1.6.7",
     "@adobe/aio-lib-core-logging": "^3.0.2",
-    "@adobe/aio-lib-files": "^4.1.4"
+    "@adobe/aio-lib-files": "^4.1.4",
+    "@azure/storage-blob": "12.34.0",
+    "bson": "6.10.4"
+  },
+  "devDependencies": {
+    "vite": "8.4.4"
   }
 }

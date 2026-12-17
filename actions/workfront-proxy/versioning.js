@@ -127,7 +127,9 @@ function createVersioningService (config, dependencies) {
   let storage = dependencies.store
   let subject
   const requesterSubject = () => {
-    subject ??= require('./identity').verifiedSubject({ authorization: `Bearer ${dependencies.token}` }, fetch)
+    subject ??= dependencies.requesterSubject
+      ? dependencies.requesterSubject()
+      : require('./identity').verifiedSubject({ authorization: `Bearer ${dependencies.token}` }, fetch)
     return subject
   }
   const store = async () => {
@@ -174,10 +176,12 @@ function createVersioningService (config, dependencies) {
     }
   }
   async function document (documentId) {
+    await dependencies.authorizeDocument?.(documentId)
     const data = await rest('GET', `DOCU/${documentId}`, { fields: 'ID,name,currentVersionID,projectID,currentVersion:version' })
     if (data?.ID !== documentId || !id(data.currentVersionID) || !id(data.projectID)) {
       throw new ProxyError(502, 'DOCUMENT_CONTEXT_INVALID', 'Workfront returned inconsistent document details.')
     }
+    await dependencies.authorizeDocument?.(documentId, data.currentVersionID)
     return data
   }
   async function context (documentId) {
@@ -201,6 +205,7 @@ function createVersioningService (config, dependencies) {
         operation.value.result?.ID === documentId && operation.value.result.currentVersionID === doc.currentVersionID
       if (operation.value?.state === 'completed' || recallConfirmed || attachmentConfirmed) {
         if ((recallConfirmed || attachmentConfirmed) && operation.value.state !== 'completed') {
+          if (attachmentConfirmed) await dependencies.recordAttachment?.(operation.value.result, lock.value.operationId)
           await db.write('operation', lock.value.operationId, { ...operation.value, state: 'completed',
             result: attachmentConfirmed ? operation.value.result :
               { recalled: true, documentId, documentVersionId: doc.currentVersionID } }, operation.etag)
@@ -222,6 +227,7 @@ function createVersioningService (config, dependencies) {
     }
   }
   async function verifyGroup (group, previous) {
+    await dependencies.verifyGroup?.(group)
     const known = new Set([...(previous?.files ?? []), ...(previous?.excluded ?? [])].map(file => file.documentId))
     const identifiers = [...new Set([...group.files, ...(group.excluded ?? [])].map(file => file.documentId))]
       .filter(documentId => !known.has(documentId))
@@ -243,6 +249,7 @@ function createVersioningService (config, dependencies) {
         const saved = await db.read('group', input.groupId)
         if (input.operation === 'getSubmissionGroup') {
           if (!saved.value) throw new ProxyError(404, 'SUBMISSION_GROUP_NOT_FOUND', 'This saved submission group could not be found.')
+          await dependencies.verifyGroup?.(saved.value)
           await rest('GET', `PROJ/${saved.value.projectId}`, { fields: 'ID' })
           return saved.value
         }
@@ -259,7 +266,10 @@ function createVersioningService (config, dependencies) {
       const saved = await db.read('operation', input.operationId)
       if (input.operation === 'getVersionOperation') {
         if (!saved.value || saved.value.owner !== owner) throw new ProxyError(404, 'VERSION_OPERATION_NOT_FOUND', 'This operation is unavailable to the current user.')
-        if (saved.value.documentId) {
+        if (saved.value.kind === 'attachVersion' && ['confirmed', 'completed'].includes(saved.value.state)) {
+          await dependencies.recordAttachment?.(saved.value.result, input.operationId)
+        }
+        if (saved.value.documentId && !['writing', 'rejected'].includes(saved.value.state)) {
           const doc = await document(saved.value.documentId)
           if (saved.value.state === 'confirmed' && saved.value.result?.currentVersionID === doc.currentVersionID) {
             await db.write('operation', input.operationId, { ...saved.value, state: 'completed' }, saved.etag)
@@ -309,6 +319,7 @@ function createVersioningService (config, dependencies) {
           await db.write('target', input.documentId, { operationId: input.operationId, state: 'writing' }, lock.etag)
           heldLock = true
         }
+        if (input.operation === 'attachVersion') await dependencies.beforeAttach?.(input)
         if (before) {
           const currentDoc = await document(input.documentId)
           const currentApproval = await approval(input.expectedVersionId)
@@ -346,6 +357,7 @@ function createVersioningService (config, dependencies) {
           const evidence = await db.read('operation', input.operationId)
           record = { ...record, documentId, state: 'confirmed', result }
           await db.write('operation', input.operationId, record, evidence.etag)
+          await dependencies.recordAttachment?.(result, input.operationId)
           const doc = await document(documentId)
           if (doc.currentVersionID !== versionId) throw new Error('Unconfirmed new version')
           result = { ID: doc.ID, name: doc.name, currentVersionID: doc.currentVersionID }

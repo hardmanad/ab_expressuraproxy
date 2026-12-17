@@ -57,7 +57,16 @@ function validateTime (value) {
   }
 }
 
+function serviceMode (config) {
+  const mode = config?.serviceMode === undefined ? 'singleTenant' : config.serviceMode
+  if (!['singleTenant', 'multiTenant'].includes(mode)) {
+    throw new ProxyError(500, 'CONFIGURATION_ERROR', 'SERVICE_MODE must be singleTenant or multiTenant.')
+  }
+  return mode
+}
+
 function validateConfig (config) {
+  serviceMode(config)
   if (typeof config.host !== 'string' || config.host.length > 253 ||
       !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/i.test(config.host) ||
       config.host.split('.').some(label => label.length > 63)) {
@@ -244,5 +253,5 @@ function validateInput (input) {
 
 module.exports = {
   ProxyError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-  validateConfig, allowedOrigin, validateInput, validateStage, validateTrigger, identifier
+  validateConfig, allowedOrigin, validateInput, validateStage, validateTrigger, identifier, serviceMode
 }
