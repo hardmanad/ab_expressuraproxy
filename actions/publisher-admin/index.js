@@ -38,7 +38,7 @@ function lifecycleInput (params, method) {
 function createAction (config, dependencies = {}) {
   const fetch = dependencies.fetch ?? globalThis.fetch
   const validateIMS = dependencies.validateIMS ?? validateInvocation
-  const logger = dependencies.logger ?? createLogger('expressuraproxy/publisher-admin', { level: 'info' })
+  const logger = dependencies.logger ?? createLogger('expressuraproxy/publisher-admin', { level: 'debug' })
   const offboarding = dependencies.offboarding ?? createOffboardingService(config, dependencies)
   return async params => {
     const requestId = randomUUID()

@@ -1,5 +1,6 @@
 const { ProxyError } = require('../approval-proxy/validation')
 const { validateDatabaseConfiguration } = require('./configuration')
+const { time } = require('../timing')
 
 const unavailable = () => new ProxyError(503, 'DATABASE_UNAVAILABLE',
   'The publisher database could not be verified. No fallback is permitted after cutover.')
@@ -28,25 +29,26 @@ async function withDatabase (config, trustedInputs, work, dependencies = {}) {
   let primary
   try {
     const generateAccessToken = dependencies.generateAccessToken ?? require('@adobe/aio-lib-core-auth').generateAccessToken
-    const token = await generateAccessToken({
+    const token = await time('database.token', () => generateAccessToken({
       clientId: trustedInputs.ADOBE_S2S_CLIENT_ID, clientSecret: trustedInputs.ADOBE_S2S_CLIENT_SECRET,
       orgId: config.organizationId, scopes: [...config.scopes]
-    }, 'prod')
+    }, 'prod'))
     signal?.throwIfAborted()
     if (typeof token?.access_token !== 'string' || !token.access_token) throw unavailable()
     // Load lazily: aio-lib-db itself loads dotenv/config when imported.
     const lib = dependencies.libDb ?? require('@adobe/aio-lib-db')
-    const db = await lib.init({ token: token.access_token, region: config.region, ow: { namespace: config.namespace } })
+    const db = await time('database.init',
+      () => lib.init({ token: token.access_token, region: config.region, ow: { namespace: config.namespace } }))
     signal?.throwIfAborted()
     if (db.region !== config.region || db.runtimeNamespace !== config.namespace) throw invalid()
-    client = await db.connect()
+    client = await time('database.connect', () => db.connect())
     signal?.throwIfAborted()
-    result = await work(client)
+    result = await time('database.work', () => work(client))
   } catch (error) {
     primary = error instanceof ProxyError ? error : unavailable()
   } finally {
     if (client) {
-      try { await client.close() } catch {
+      try { await time('database.close', () => client.close()) } catch {
         const cleanup = new ProxyError(503, 'DATABASE_CLOSE_UNCONFIRMED',
           'Database connection cleanup could not be confirmed; do not replay completed writes.')
         if (primary) {

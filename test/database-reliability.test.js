@@ -239,7 +239,11 @@ test('the private timer reclaims abandoned mixed-owner allocations and safely re
     upload.capabilityExpiresAt = upload.expiresAt + 120000
   }, { admission: true })
   let fail = true
+  const logs = []
   const action = createAction(h.config, { ...h.deps,
+    logger: Object.fromEntries(['info', 'debug', 'error'].map(level => [
+      level, value => logs.push({ level, ...JSON.parse(value) })
+    ])),
     authorize: async () => assert.fail('Scheduled cleanup must not require a user grant'),
     verifyTenantPrincipal: async () => assert.fail('Scheduled cleanup must not require a user principal'),
     storageFetch: async (url, options) => {
@@ -253,6 +257,8 @@ test('the private timer reclaims abandoned mixed-owner allocations and safely re
   t.mock.timers.tick(h.config.upload.allocationSeconds * 1000 + 1)
   const partial = await action(alarm)
   assert.equal(partial.stagingFailed, 1)
+  assert.ok(logs.some(log => log.level === 'error' && log.event === 'database.recovery.staging_failed'))
+  assert.ok(logs.some(log => log.level === 'error' && log.event === 'scheduled_job.partial_failure' && log.stagingFailed === 1))
   assert.equal(partial.stagingDeleted, 0)
   assert.equal(h.blobs.has(second.store.objectKey(second.upload.uploadId, 'staging')), false)
   assert.equal(h.blobs.has(second.store.objectKey(second.upload.uploadId, 'sealed')), true)

@@ -4,7 +4,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const { Readable } = require('node:stream')
 const { TenantUploadStore, MAX_INTENTS, MAX_BYTES } = require('../actions/workfront-proxy/tenant-storage')
 const { createTenantUploadService, runTenantUploadWorker } = require('../actions/workfront-proxy/tenant-uploads')
-const { ProxyError } = require('../actions/workfront-proxy/validation')
+const { ProxyError, parseBody, validateInput } = require('../actions/workfront-proxy/validation')
 const { createAction: createApprovalAction } = require('../actions/approval-proxy')
 const { createAction: createWorkfrontAction } = require('../actions/workfront-proxy')
 const { POLICY } = require('../actions/tenant-readiness')
@@ -33,6 +33,8 @@ const metadata = () => ({
 })
 const ready = async () => ({ revision: 'synthetic-readiness-v1', expiresAt: Date.now() + 60000 })
 const digest = value => createHash('sha256').update(value).digest('hex')
+const inlineMetadata = () => ({ ...metadata(), operation: 'uploadInline', tokenType: 'Bearer',
+  attachment: { projectId }, contentBase64: Buffer.from('abc').toString('base64') })
 
 function context (index = 1, subject = 'synthetic-user') {
   const value = {
@@ -61,6 +63,7 @@ function harness () {
     blobs.set(key, value)
     return value
   }
+
   const files = {
     list: async () => assert.fail('Tenant upload point operations must not enumerate customers or the legacy index'),
     generatePresignURL: async (key, options) => {
@@ -170,6 +173,130 @@ function harness () {
   return { blobs, calls, capabilities, dispatches, transfers, attachments, hooks, files, storageFetch,
     transfer, save, tokens, service, prepare, queue, complete }
 }
+
+test('Files inline uploads use the guarded coordinator without staging, dispatch or polling, and duplicate invocations cannot repeat writes', async () => {
+  const h = harness()
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const s = h.service(context(), { fetch: async (url, options) => {
+    const response = await h.transfer(url, options)
+    entered.resolve()
+    await release.promise
+    return response
+  } })
+  const input = inlineMetadata()
+  const running = s.service.handle(input, s.ctx.owner, s.token)
+  await entered.promise
+  try {
+    await assert.rejects(s.service.handle(input, s.ctx.owner, s.token),
+      { code: 'INLINE_UPLOAD_UNCONFIRMED', reconciliationRequired: true })
+  } finally { release.resolve() }
+  const result = await running
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.data.submissionId, input.submissionId)
+  assert.equal(result.data.document.ID, documentId)
+  assert.equal((await s.service.submissionStatus(result.data.uploadId)).phase, 'attached')
+  assert.deepEqual(await s.service.handle(input, s.ctx.owner, s.token), result)
+  assert.equal(h.transfers.length, 1)
+  assert.equal(h.attachments.length, 1)
+  assert.ok(h.transfers[0].bytes.includes(Buffer.from('\r\n\r\nabc\r\n')))
+  assert.equal(h.dispatches.length, 0)
+  assert.equal(h.capabilities.some(item => item.key.includes('/objects/')), false)
+  assert.equal(h.calls.some(item => item.key.includes('/objects/')), false)
+  const ledger = JSON.stringify((await s.store.read()).data)
+  assert.equal(ledger.includes(input.contentBase64), false)
+  assert.equal(ledger.includes(s.token), false)
+  for (const changes of [{ contentBase64: Buffer.from('xyz').toString('base64') },
+    { attachment: { projectId: 'f'.repeat(32) } }]) {
+    await assert.rejects(s.service.handle({ ...input, ...changes }, s.ctx.owner, s.token), { code: 'UPLOAD_SUBMISSION_CONFLICT' })
+  }
+  await assert.rejects(s.service.handle(input, context(1, 'other-user').owner, s.token), { code: 'WORKFRONT_IDENTITY_MISMATCH' })
+  assert.equal(h.transfers.length, 1)
+})
+
+test('Files inline uploads share per-user and per-connection execution admission with staged jobs', async () => {
+  const h = harness()
+  const entered = [Promise.withResolvers(), Promise.withResolvers()]
+  const release = Promise.withResolvers()
+  const dependencies = { fetch: async (url, options) => {
+    const response = await h.transfer(url, options)
+    entered[h.transfers.length - 1].resolve()
+    await release.promise
+    return response
+  } }
+  const first = h.service(context(), dependencies)
+  const second = h.service(context(1, 'second-user'), dependencies)
+  const third = h.service(context(1, 'third-user'), dependencies)
+  const running = first.service.handle(inlineMetadata(), first.ctx.owner, first.token)
+  await entered[0].promise
+  let another
+  try {
+    await assert.rejects(first.service.handle(inlineMetadata(), first.ctx.owner, first.token), { code: 'TENANT_UPLOAD_BUSY' })
+    another = second.service.handle(inlineMetadata(), second.ctx.owner, second.token)
+    await entered[1].promise
+    await assert.rejects(third.service.handle(inlineMetadata(), third.ctx.owner, third.token), { code: 'TENANT_UPLOAD_BUSY' })
+  } finally { release.resolve() }
+  await Promise.all([running, another])
+  assert.equal(h.transfers.length, 2)
+  assert.equal(h.attachments.length, 2)
+  assert.equal(h.dispatches.length, 0)
+})
+
+test('inline requests enforce the exact 64 KiB JSON ceiling, canonical bytes and public target fields before allocating', async () => {
+  const selected = { ...config, upload: { ...config.upload, maxBytes: 65536, userBytes: 65536, orgBytes: 131072 } }
+  const input = { ...inlineMetadata(), fileName: '\u00e9.png', sizeBytes: 49000, contentBase64: '' }
+  while (Buffer.byteLength(JSON.stringify(input)) % 4) input.fileName += 'x'
+  input.sizeBytes = (65536 - Buffer.byteLength(JSON.stringify(input))) / 4 * 3
+  input.contentBase64 = Buffer.alloc(input.sizeBytes).toString('base64')
+  assert.equal(Buffer.byteLength(JSON.stringify(input)), 65536)
+  assert.deepEqual(validateInput(parseBody(Buffer.from(JSON.stringify(input)).toString('base64')), selected), input)
+  const tooLarge = { ...input, sizeBytes: input.sizeBytes + 1,
+    contentBase64: Buffer.alloc(input.sizeBytes + 1).toString('base64') }
+  assert.throws(() => validateInput(tooLarge, selected), { code: 'REQUEST_TOO_LARGE', status: 413 })
+  assert.throws(() => parseBody(Buffer.from(JSON.stringify(tooLarge)).toString('base64')), { code: 'REQUEST_TOO_LARGE', status: 413 })
+  const h = harness()
+  const s = h.service()
+  for (const changes of [{ contentBase64: 'YQ' }, { contentBase64: 'YQ==' },
+    { contentBase64: 'YR==', sizeBytes: 1 }, { contentBase64: 'YWJj\n' },
+    { tokenType: 'sessionID' }, { attachment: { projectId, url: 'https://untrusted.example' } },
+    { inlineDigest: 'a'.repeat(64) }, { accessToken: s.token }, { owner: s.ctx.owner }]) {
+    await assert.rejects(s.service.handle({ ...inlineMetadata(), ...changes }, s.ctx.owner, s.token), { code: 'INVALID_INPUT' })
+  }
+  assert.equal(h.transfers.length, 0)
+  assert.equal(h.blobs.has(s.store.prefix + 'control.json'), false)
+  assert.throws(() => validateInput(inlineMetadata(), { ...config, serviceMode: 'singleTenant' }), { code: 'UNSUPPORTED_OPERATION' })
+})
+
+test('inline uploads retain fresh write-time identity checks and never repeat uncertain provider writes', async () => {
+  for (const failure of ['transfer-grant', 'attachment-grant', 'transfer-response', 'attachment-response']) {
+    const h = harness()
+    const ctx = context()
+    let checks = 0
+    const s = h.service(ctx, {
+      verifyWorker: async () => ++checks === (failure === 'transfer-grant' ? 1 : failure === 'attachment-grant' ? 2 : 0)
+        ? context(1, 'revoked-user') : ctx,
+      fetch: async (url, options) => {
+        const response = await h.transfer(url, options)
+        if (failure === 'transfer-response') throw new TypeError('Transfer response lost')
+        return response
+      },
+      ...(failure === 'attachment-response' ? { rest: async (method, path, query, body) => {
+        if (method === 'GET') return { ID: projectId, esmID: 'synthetic-esm' }
+        h.attachments.push({ method, path, query, body })
+        throw new TypeError('Attachment response lost')
+      } } : {})
+    })
+    const input = inlineMetadata()
+    await assert.rejects(s.service.handle(input, ctx.owner, s.token), {
+      code: failure.endsWith('grant') ? 'WORKFRONT_IDENTITY_MISMATCH'
+        : failure === 'transfer-response' ? 'WORKFRONT_UPLOAD_OUTCOME_UNKNOWN' : 'VERSION_OUTCOME_UNKNOWN'
+    })
+    await assert.rejects(s.service.handle(input, ctx.owner, s.token))
+    assert.equal(h.transfers.length, failure === 'transfer-grant' ? 0 : 1)
+    assert.equal(h.attachments.length, failure === 'attachment-response' ? 1 : 0)
+    assert.equal(h.dispatches.length, 0)
+  }
+})
 
 function approvalHarness (s, responses) {
   const calls = []
@@ -458,6 +585,7 @@ function versionHarness (h, s, subject = 'synthetic-user') {
       }
       let data
       if (options.method === 'POST') {
+        assert.ok(target.pathname.startsWith('/attask/api/v21.0/'), 'Writes retain the configured API version')
         const resource = target.pathname.split('/').at(-1)
         const updates = JSON.parse(new URLSearchParams(options.body).get('updates'))
         assert.equal(updates.handle, 'synthetic-handle')
@@ -469,13 +597,19 @@ function versionHarness (h, s, subject = 'synthetic-user') {
         } else {
           assert.equal(resource, 'DOCU')
           assert.equal(updates.objID, projectId)
+          assert.deepEqual(updates.currentVersion, { fileName: 'export.png' })
           data = { ID: documentId, currentVersionID: state.version }
         }
         if (state.failWrite) throw new TypeError('Lost provider acknowledgement')
       } else if (target.pathname.endsWith(`/PROJ/${projectId}`)) data = { ID: projectId }
       else {
         assert.ok(target.pathname.endsWith(`/DOCU/${documentId}`))
-        data = { ID: documentId, currentVersionID: state.version, projectID: projectId, name: 'export.png', currentVersion: { version: '2' } }
+        if (target.pathname !== `/attask/api/v22.0/DOCU/${documentId}`) {
+          return new Response(JSON.stringify({ error: { message: 'Unsupported esmVersionID selector before v22' } }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } })
+        }
+        data = { ID: documentId, currentVersionID: state.version, projectID: projectId, name: 'export.png',
+          currentVersion: { esmVersionID: state.version === documentVersionId ? '0' : '1' } }
       }
       return new Response(JSON.stringify({ data }), { headers: { 'Content-Type': 'application/json' } })
     }
@@ -490,6 +624,29 @@ function versionHarness (h, s, subject = 'synthetic-user') {
     })
   }
 }
+
+test('Files recovery tracking is idempotent, quota-bound and cannot authorize replayed approvals', async () => {
+  const h = harness()
+  const s = h.service()
+  const id = randomUUID()
+  const intent = { uploadId: id, submissionId: randomUUID(), owner: s.ctx.owner,
+    metadataDigest: 'a'.repeat(64), phase: 'attached', createdAt: 1, attachmentAt: 1, filesRemoved: true,
+    reconnected: true, documentId, documentVersionId, projectId }
+  await Promise.all([s.service.importAssociation(intent), s.service.importAssociation(intent)])
+  assert.equal((await s.store.read()).data.intents.length, 1)
+  await s.service.assertTrackedDocument(documentId, documentVersionId)
+  await assert.rejects(s.service.importAssociation({ ...intent, documentVersionId: 'f'.repeat(32) }),
+    { code: 'RECONNECTION_CONFLICT' })
+  await assert.rejects(s.service.claimApproval({ submissionId: intent.submissionId, documentVersionId,
+    templateId: 'template', paths: [] }), { code: 'TENANT_APPROVAL_NOT_OWNED' })
+  await s.store.edit(data => {
+    while (data.intents.length < MAX_INTENTS) data.intents.push({ ...intent, uploadId: randomUUID(), submissionId: randomUUID() })
+  })
+  await assert.rejects(s.service.importAssociation({ ...intent, uploadId: randomUUID(), submissionId: randomUUID() }),
+    { code: 'TENANT_TRACKING_QUOTA_EXCEEDED' })
+  assert.deepEqual(h.attachments, [])
+  assert.deepEqual(h.dispatches, [])
+})
 
 test('public tenant version workflow tracks first attachments, scoped groups, requester recall, DOCV and new approval admission', async () => {
   const h = harness()
@@ -511,6 +668,7 @@ test('public tenant version workflow tracks first attachments, scoped groups, re
   v.state.approval = { ...approvalCreated, creatorId: 'synthetic-user' }
   const pending = (await v.invoke({ operation: 'getVersionContext', documentId })).body.data.result
   assert.equal(pending.canRecall, true)
+  assert.equal(pending.version, '1')
   assert.equal(pending.canAddVersion, false)
   const recall = { operation: 'recallApproval', documentId, expectedVersionId: documentVersionId,
     approvalGuid: 'approval-1', operationId: randomUUID() }
@@ -521,6 +679,7 @@ test('public tenant version workflow tracks first attachments, scoped groups, re
   const next = await v.invoke(request)
   assert.equal(next.statusCode, 200)
   assert.equal(next.body.data.result.currentVersionID, 'f'.repeat(32))
+  assert.equal((await v.invoke({ operation: 'getVersionContext', documentId })).body.data.result.version, '2')
   assert.equal((await v.invoke(request)).statusCode, 200)
   assert.deepEqual(v.writes, ['DOCU', 'recall', 'DOCV'])
   const intent = (await first.store.read()).data.intents.find(item => item.submissionId === second.input.submissionId)
@@ -641,6 +800,112 @@ test('pending, foreign-requester and superseded tenant targets cannot be changed
   assert.deepEqual(v.writes, ['DOCV'])
 })
 
+test('Files staged and inline attachments commit the journal, tracking and DOCV target in one checkpoint', async () => {
+  for (const inline of [false, true]) {
+    const h = harness()
+    const doc = { ID: documentId, currentVersionID: documentVersionId, projectID: projectId,
+      name: 'Original document', currentVersion: { version: 1 } }
+    const s = h.service(context(), {
+      fetch: (url, options) => url.endsWith('/upload') ? h.transfer(url, options) : Promise.resolve(Response.json(approvalReady)),
+      rest: async (method, path, query, body, _token, apiVersion) => {
+        if (path === `PROJ/${projectId}`) return { ID: projectId, esmID: 'synthetic-esm' }
+        if (method === 'GET') {
+          assert.equal(apiVersion, '22.0', 'Worker and inline attachment reads must support esmVersionID')
+          return { ...doc }
+        }
+        assert.equal(apiVersion, '21.0', 'Worker and inline attachment writes keep the configured API version')
+        h.attachments.push({ method, path, query, body })
+        if (path === 'DOCV') {
+          doc.currentVersionID = 'f'.repeat(32)
+          return { ID: doc.currentVersionID, documentID: documentId }
+        }
+        return { ID: documentId, currentVersionID: documentVersionId }
+      }
+    })
+    for (const version of [false, true]) {
+      const input = { ...metadata(), attachment: { projectId,
+        ...(version ? { documentId, expectedVersionId: documentVersionId } : {}) } }
+      const commits = []
+      h.hooks.before = async (key, options) => {
+        if (!key.endsWith('/control.json') || options.method !== 'PUT') return
+        const data = JSON.parse(options.body)
+        const operation = data.versioning?.operation.find(item => item.id === input.submissionId)
+        if (operation?.value.state !== 'completed') return
+        commits.push(data)
+        assert.equal(data.intents.find(item => item.submissionId === input.submissionId).phase, 'attached')
+        if (version) assert.deepEqual(data.versioning.target.find(item => item.id === documentId).value,
+          { operationId: input.submissionId, state: 'completed' })
+      }
+      const result = inline
+        ? (await s.service.handle({ ...input, operation: 'uploadInline', tokenType: 'Bearer',
+            contentBase64: Buffer.from('abc').toString('base64') }, s.ctx.owner, s.token)).data
+        : await s.service.runWorker((await h.queue(await h.prepare(s, input))).worker)
+      assert.equal(result.document.ID, documentId)
+      assert.equal(result.document.currentVersionID, version ? 'f'.repeat(32) : documentVersionId)
+      if (version) assert.equal(result.document.name, doc.name)
+      assert.equal(commits.length, 1)
+    }
+    assert.deepEqual(h.attachments.map(item => item.path), ['DOCU', 'DOCV'])
+  }
+})
+
+test('Files completion acknowledgement loss retains all outcomes atomically, and rejected commits cannot report partial completion', async () => {
+  for (const acknowledgementLost of [false, true]) {
+    const h = harness()
+    const first = await h.complete()
+    await first.service.attachDocument({ uploadId: first.prepared.data.uploadId, projectId }, first.token)
+    const second = await h.complete(h.service(first.ctx))
+    const v = versionHarness(h, first)
+    const request = v.attach(second, true)
+    const terminal = (key, options) => key.endsWith('/control.json') && options.method === 'PUT' &&
+      JSON.parse(options.body).versioning?.operation.some(item => item.id === request.operationId && item.value.state === 'completed')
+    if (acknowledgementLost) h.hooks.afterPut = async (key, options) => {
+      if (!terminal(key, options)) return
+      delete h.hooks.afterPut
+      throw new TypeError('Atomic completion acknowledgement lost')
+    }
+    else h.hooks.before = async (key, options) => {
+      if (terminal(key, options)) return new Response(null, { status: 503 })
+    }
+    assert.equal((await v.invoke(request)).body.error.code, 'VERSION_OUTCOME_UNKNOWN')
+    const data = (await first.store.read()).data
+    assert.equal(data.versioning.operation.find(item => item.id === request.operationId).value.state,
+      acknowledgementLost ? 'completed' : 'writing')
+    assert.equal(data.intents.find(item => item.submissionId === request.submissionId).phase,
+      acknowledgementLost ? 'attached' : 'attaching')
+    assert.equal(data.versioning.target.find(item => item.id === documentId).value.state,
+      acknowledgementLost ? 'completed' : 'writing')
+    const replay = await v.invoke(request)
+    assert.equal(replay.statusCode, acknowledgementLost ? 200 : 409)
+    assert.deepEqual(v.writes, ['DOCV'])
+  }
+})
+
+test('Files atomic completion never unlocks a target replaced after the provider write', async () => {
+  const h = harness()
+  const first = await h.complete()
+  await first.service.attachDocument({ uploadId: first.prepared.data.uploadId, projectId }, first.token)
+  const second = await h.complete(h.service(first.ctx))
+  const v = versionHarness(h, first)
+  const request = v.attach(second, true)
+  const other = randomUUID()
+  h.hooks.before = async (key, options) => {
+    if (!key.endsWith('/control.json') || options.method !== 'PUT' ||
+        !JSON.parse(options.body).versioning?.operation.some(item => item.id === request.operationId && item.value.state === 'completed')) return
+    delete h.hooks.before
+    await first.store.edit(data => {
+      data.versioning.target.find(item => item.id === documentId).value = { operationId: other, state: 'writing' }
+    })
+  }
+  assert.equal((await v.invoke(request)).body.error.code, 'VERSION_OUTCOME_UNKNOWN')
+  const data = (await first.store.read()).data
+  assert.deepEqual(data.versioning.target.find(item => item.id === documentId).value, { operationId: other, state: 'writing' })
+  assert.equal(data.versioning.operation.find(item => item.id === request.operationId).value.state, 'writing')
+  assert.equal(data.intents.find(item => item.submissionId === request.submissionId).phase, 'attaching')
+  assert.equal((await v.invoke(request)).statusCode, 409)
+  assert.deepEqual(v.writes, ['DOCV'])
+})
+
 test('tenant attachment tracking recovers confirmed storage outcomes without replaying provider writes', async () => {
   const h = harness()
   const first = await h.complete()
@@ -650,19 +915,49 @@ test('tenant attachment tracking recovers confirmed storage outcomes without rep
   let lost = false
   h.hooks.afterPut = async (key, options) => {
     if (!lost && key.endsWith('control.json') && JSON.parse(options.body).versioning?.operation.some(item =>
-      item.value.kind === 'attachVersion' && item.value.state === 'confirmed')) {
+      item.value.kind === 'attachVersion' && item.value.state === 'completed')) {
       lost = true
       throw new TypeError('Lost durable confirmation acknowledgement')
     }
   }
   const request = v.attach(second, true)
   assert.equal((await v.invoke(request)).body.error.code, 'VERSION_OUTCOME_UNKNOWN')
-  assert.equal((await v.invoke(request)).body.error.reconciliationRequired, true)
+  assert.equal((await v.invoke(request)).statusCode, 200)
   assert.equal((await v.invoke({ operation: 'getVersionOperation', operationId: request.operationId })).body.data.result.state, 'completed')
   assert.equal((await v.invoke({ operation: 'getVersionContext', documentId })).body.data.result.canAddVersion, true)
   assert.equal((await first.store.read()).data.intents.find(item => item.submissionId === second.input.submissionId).phase, 'attached')
   assert.deepEqual(v.writes, ['DOCV'])
 })
+
+test('ordinary tenant status reads do not acquire metadata permits or write the Files ledger, but honor erasure', async () => {
+  const h = harness()
+  const s = await h.queue()
+  const before = h.calls.length
+  for (let index = 0; index < 3; index++) {
+    assert.equal((await s.service.handle({ operation: 'getUploadStatus', jobId: s.worker.jobId }, s.ctx.owner)).data.state, 'queued')
+  }
+  assert.equal(h.calls.slice(before).filter(call => call.method === 'PUT').length, 0)
+  await assert.rejects(s.service.handle({ operation: 'getUploadStatus', jobId: s.worker.jobId }, context(2).owner),
+    { code: 'UPLOAD_NOT_OWNED' })
+  s.store.registry.assertErasureOpen = async () => { throw new ProxyError(403, 'TENANT_ERASURE_FENCED', 'Erasure is fenced') }
+  await assert.rejects(s.service.handle({ operation: 'getUploadStatus', jobId: s.worker.jobId }, s.ctx.owner),
+    { code: 'TENANT_ERASURE_FENCED' })
+});
+
+test('upload admission consumes the verified wrapper readiness lease once and subsequent checks stay fresh', async () => {
+  const h = harness()
+  let checks = 0
+  const s = await h.prepare(h.service(context(), {
+    initialReadiness: await ready(),
+    authorize: async () => { checks++; return ready() }
+  }))
+  assert.equal(checks, 0)
+  await s.service.handle({ operation: 'refreshUpload', uploadId: s.prepared.data.uploadId }, s.ctx.owner)
+  assert.equal(checks, 1)
+  await assert.rejects(h.prepare(h.service(context(2), {
+    initialReadiness: { revision: 'expired', expiresAt: 0 }
+  })), { code: 'TENANT_READINESS_UNVERIFIED' })
+});
 
 test('unknown tenant provider outcomes retain intent and operation locks without a repeat or fabricated tracking', async () => {
   for (const kind of ['attachVersion', 'recallApproval']) {
@@ -869,6 +1164,26 @@ test('public evidence lookup uses verified connection ownership, strict triples 
     receipts: [{ documentId, documentVersionId }] }))
   assert.equal(legacy.body.error.code, 'TENANT_STORAGE_UNAVAILABLE')
   assert.equal(h.attachments.length, 1)
+})
+
+test('public tenant inline routing passes only the verified owner and individual token and returns the confirmed attachment', async () => {
+  const h = harness()
+  const s = h.service()
+  const a = approvalHarness({ ...s, input: metadata() }, [])
+  const workfront = createWorkfrontAction(a.selected, a.dependencies)
+  const input = inlineMetadata()
+  const result = await workfront(a.params(input))
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.body.data.submissionId, input.submissionId)
+  assert.equal(result.body.data.document.ID, documentId)
+  assert.equal(h.transfers.length, 1)
+  assert.equal(h.attachments.length, 1)
+  assert.equal(h.dispatches.length, 0)
+  assert.equal(a.calls.length, 0)
+  const mismatched = a.params({ ...inlineMetadata() })
+  mismatched.__ow_headers['x-workfront-access-token'] = 'another-grant'
+  assert.equal((await workfront(mismatched)).statusCode, 403)
+  assert.equal(h.transfers.length, 1)
 })
 
 test('public tenant staging and narrow attachment feed the same guarded connector and retain confirmation before success', async () => {
@@ -1088,6 +1403,31 @@ test('admits only one executing job per individual and two per connection withou
   assert.equal(h.dispatches.length, 4)
 })
 
+test('configured Files admission atomically allows three jobs per user and six per connection, then releases capacity', async () => {
+  const h = harness()
+  const selected = { ...config, upload: { ...config.upload, maxConcurrentPerUser: 3, maxConcurrentPerTenant: 6 } }
+  const firstUser = h.service(context(), { config: selected })
+  const prepared = []
+  for (let index = 0; index < 4; index++) prepared.push(await h.prepare(firstUser))
+  const results = await Promise.allSettled(prepared.map(s => h.queue(s)))
+  const admitted = results.filter(result => result.status === 'fulfilled')
+  assert.equal(admitted.length, 3, JSON.stringify(results.filter(result => result.status === 'rejected').map(result => ({
+    code: result.reason.code, message: result.reason.message
+  }))))
+  assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason.code), ['TENANT_UPLOAD_BUSY'])
+  const secondUser = h.service(context(1, 'second-user'), { config: selected })
+  const secondPrepared = []
+  for (let index = 0; index < 3; index++) secondPrepared.push(await h.prepare(secondUser))
+  await Promise.all(secondPrepared.map(s => h.queue(s)))
+  const thirdUser = h.service(context(1, 'third-user'), { config: selected })
+  await assert.rejects(h.queue(await h.prepare(thirdUser)), { code: 'TENANT_UPLOAD_BUSY' })
+  assert.equal(h.dispatches.length, 6)
+  const first = admitted[0].value
+  await first.service.runWorker(h.dispatches.find(worker => worker.uploadId === first.prepared.data.uploadId))
+  await h.queue(await h.prepare(thirdUser))
+  assert.equal(h.dispatches.length, 7)
+})
+
 test('streams only scoped sealed bytes, binds dispatch to the connection and never persists a grant', async () => {
   const h = harness()
   const s = await h.complete()
@@ -1128,6 +1468,82 @@ test('changed staging, revoked worker access and readiness loss stop before the 
   }
 })
 
+test('Files workers reuse startup identity but freshly verify before both provider writes', async () => {
+  for (const revokedAt of [0, 2, 3]) {
+    const h = harness()
+    const s = await h.queue(await h.prepare(h.service(), { ...metadata(), attachment: { projectId } }))
+    let checks = 0
+    let posts = 0
+    const dependencies = {
+      files: h.files, storageFetch: h.storageFetch, fetch: h.transfer, authorize: ready,
+      findActiveConnection: async () => ({ ...s.ctx, state: 'active' }),
+      identityServices: () => {
+        checks++
+        return {
+          verifyIndividual: async () => ({ subject: revokedAt && checks >= revokedAt ? 'wrong-user' : 'synthetic-user' }),
+          readCurrentCustomer: async () => [{ ID: s.ctx.customerId, imsOrgID: s.ctx.organizationId }],
+          readWorkfrontSession: async () => ({ customerID: s.ctx.customerId, userID: 'f'.repeat(32), isAdmin: false })
+        }
+      },
+      rest: async (method, path) => {
+        if (path === `PROJ/${projectId}`) return { ID: projectId, esmID: 'synthetic-esm' }
+        if (method === 'POST') { posts++; return { ID: documentId, currentVersionID: documentVersionId } }
+        assert.equal(path, `DOCU/${documentId}`)
+        return { ID: documentId, currentVersionID: documentVersionId, name: 'export.png', projectID: projectId }
+      }
+    }
+    const running = runTenantUploadWorker(config, s.worker, dependencies)
+    if (revokedAt === 3) await assert.rejects(running, { code: 'WORKFRONT_IDENTITY_MISMATCH' })
+    else assert.equal((await running).state, revokedAt ? 'failed' : 'completed')
+    assert.equal(checks, revokedAt === 2 ? 2 : 3)
+    assert.equal(posts, revokedAt ? 0 : 1)
+    assert.equal(h.transfers.length, revokedAt === 2 ? 0 : 1)
+    const status = await s.service.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+    assert.equal(status.data.state, revokedAt ? 'failed' : 'completed')
+    if (!revokedAt) {
+      assert.equal(status.data.document.ID, documentId)
+      await assert.rejects(s.service.handle({ ...s.input, attachment: { projectId: 'f'.repeat(32) } }, s.ctx.owner),
+        { code: 'UPLOAD_SUBMISSION_CONFLICT' })
+      await assert.rejects(s.service.attachDocument({ uploadId: s.prepared.data.uploadId, projectId }, s.token),
+        { code: 'WORKER_ATTACHMENT_REQUIRED' })
+      assert.equal((await runTenantUploadWorker(config, s.worker, dependencies)).claimed, false)
+      assert.equal(posts, 1)
+    }
+  }
+})
+
+test('combined DOCV workers use guarded native REST transport rather than the public mutation route', async () => {
+  const h = harness()
+  const original = await h.complete()
+  await original.service.attachDocument({ uploadId: original.prepared.data.uploadId, projectId }, original.token)
+  let currentVersionID = documentVersionId
+  let versions = 0
+  const response = data => new Response(JSON.stringify({ data }), { headers: { 'Content-Type': 'application/json' } })
+  const s = await h.queue(await h.prepare(h.service(original.ctx, {
+    rest: undefined,
+    fetch: async (url, options) => {
+      const path = new URL(url).pathname
+      if (path.endsWith('/upload')) return h.transfer(url, options)
+      if (path.includes('/unified-approvals-connector/')) return new Response(JSON.stringify({ isApprovalActive: true }))
+      if (path.endsWith(`/PROJ/${projectId}`)) return response({ ID: projectId, esmID: 'synthetic-esm' })
+      if (path.endsWith(`/DOCU/${documentId}`)) return response({
+        ID: documentId, currentVersionID, projectID: projectId, name: 'Original name', currentVersion: { version: 1 }
+      })
+      assert.ok(path.endsWith('/DOCV'))
+      assert.equal(options.method, 'POST')
+      assert.equal(JSON.parse(new URLSearchParams(options.body).get('updates')).documentID, documentId)
+      versions++
+      currentVersionID = 'f'.repeat(32)
+      return response({ ID: currentVersionID, documentID: documentId })
+    }
+  }), { ...metadata(), attachment: { projectId, documentId, expectedVersionId: documentVersionId } }))
+  const result = await s.service.runWorker(s.worker)
+  assert.equal(result.document.ID, documentId)
+  assert.equal(result.document.currentVersionID, currentVersionID)
+  assert.equal(result.document.name, 'Original name')
+  assert.equal(versions, 1)
+})
+
 test('fresh private worker resolution rejects foreign principals and replaced registry identities before transfer', async () => {
   const h = harness()
   const s = await h.queue()
@@ -1147,6 +1563,7 @@ test('fresh private worker resolution rejects foreign principals and replaced re
   await assert.rejects(runTenantUploadWorker(config, s.worker, dependencies), { code: 'TENANT_CONNECTION_MISMATCH' })
   replaced = false
   await assert.rejects(runTenantUploadWorker(config, { ...s.worker, tenant: { ...s.worker.tenant, host: 'bad.example' } }, dependencies), { code: 'INVALID_INPUT' })
+  await assert.rejects(runTenantUploadWorker(config, { ...s.worker, verifiedWorkerToken: s.token }, dependencies), { code: 'INVALID_INPUT' })
   const reordered = { ...s.worker, tenant: {
     connectionId: s.ctx.connectionId, tenantId: s.ctx.tenantId, organizationId: s.ctx.organizationId
   } }

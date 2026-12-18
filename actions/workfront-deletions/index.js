@@ -11,7 +11,7 @@ const { receiveTenantEvents } = require('./tenant')
 const FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query', 'WORKFRONT_DELETE_WEBHOOK_TOKEN'])
 
 function createWebhook (config, secret, dependencies = {}) {
-  const logger = dependencies.logger ?? createLogger('workfront-delete-events', { level: 'info' })
+  const logger = dependencies.logger ?? createLogger('workfront-delete-events', { level: 'debug' })
   return async params => {
     const requestId = randomUUID()
     let result

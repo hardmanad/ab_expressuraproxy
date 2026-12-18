@@ -1,6 +1,8 @@
 const { createUploadService } = require('./uploads')
 const { ProxyError } = require('./validation')
-exports.main = async params => {
+const { withTimingContext, time } = require('../timing')
+const { withStorageCapabilityCache } = require('./storage')
+exports.main = params => withStorageCapabilityCache(() => withTimingContext({ ...params, action: 'workfront-upload-worker' }, () => time('worker.total', async () => {
   try {
     const config = require('./config.json')
     const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config, true)
@@ -15,4 +17,4 @@ exports.main = async params => {
       reconciliationRequired: true, retryable: false
     } }
   }
-}
+})))

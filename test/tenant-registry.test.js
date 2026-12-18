@@ -8,6 +8,8 @@ const { TenantUploadStore } = require('../actions/workfront-proxy/tenant-storage
 const { TenantSubscriptionStore } = require('../actions/tenant-subscriptions')
 const { createAction } = require('../actions/workfront-proxy')
 const { listCustomers, customerQuery } = require('../actions/publisher-admin/customers')
+const { createTenantDeletionService } = require('../actions/tenant-deletion')
+const { DeletionStore, receiptBinding, EXECUTION_DRAIN_MS } = require('../actions/tenant-deletion-storage')
 
 const ORG_A = '000000000000000000000001@AdobeOrg'
 const ORG_B = '000000000000000000000002@AdobeOrg'
@@ -475,11 +477,85 @@ test('paged listing exhausts more than 1000 pre-existing canonical connections a
   assert.ok(rows.every(row => !Object.hasOwn(row, 'imsOrgName') && row.offboarding === null && /^[a-f0-9]{64}$/.test(row.revision)))
   assert.deepEqual(Object.keys(rows[0]).sort(), [
     'tenantId', 'connectionId', 'imsOrgId', 'workfrontCustomerId', 'workfrontHost',
-    'connectionStatus', 'revision', 'offboarding', 'existingSessions'
+    'connectionStatus', 'revision', 'offboarding', 'deletion', 'existingSessions'
   ].sort())
   for (const secret of ['private-runtime-credential', 'private-provider-marker', 'tenant-registry/', 'etag']) {
     assert.ok(!JSON.stringify(rows).includes(secret))
   }
+})
+
+test('publisher listing reads current background deletion phases, deadlines and overdue state without exposing authority or mutating records', async () => {
+  const h = storage()
+  let now = Date.now()
+  const pending = await h.registry.beginConnection(input())
+  const active = await h.registry.activateConnection(ORG_A, pending.connectionId)
+  await h.registry.suspendConnection(ORG_A, active.connectionId)
+  const service = createTenantDeletionService(config, h.registry, { files: h.files, registryFetch: h.fetch, now: () => now })
+  const context = await service.context(active, true)
+  let accepted = await service.start(active, {
+    tenantId: active.tenantId, connectionId: active.connectionId, confirmedHost: active.host, consent: true,
+    revision: context.revision, idempotencyKey: randomUUID()
+  })
+  accepted = await service.schedule(active, {
+    tenantId: active.tenantId, connectionId: active.connectionId, jobId: accepted.deletion.job.jobId, revision: accepted.revision
+  }, 'private-cleanup-authority', 'a'.repeat(64))
+  const listed = listing(h, { dependencies: { now: () => now } })
+  const first = (await listed.read()).customers[0]
+  assert.equal(first.deletion.automatic, true)
+  assert.equal(first.deletion.jobId, accepted.deletion.job.jobId)
+  assert.equal(first.deletion.phase, 'draining_work')
+  assert.equal(first.deletion.overdue, false)
+  assert.equal(first.deletion.resumeAfter, null)
+  const current = await h.registry.organization(ORG_A)
+  await h.registry.put(h.registry.organizationKey(ORG_A), {
+    ...current.data, offboarding: { ...current.data.offboarding, erasureFencedAt: now }
+  }, current.etag)
+  const journal = new DeletionStore(h.registry)
+  const saved = await journal.read(ORG_A)
+  await journal.save({ ...saved.data, phase: 'fencing', blockers: ['EXECUTIONS_DRAINING'] }, saved.etag)
+  const before = new Map(h.records)
+  const paused = (await listed.read()).customers[0]
+  assert.equal(paused.offboarding.phase, 'draining_work')
+  assert.equal(paused.deletion.phase, 'fencing')
+  assert.equal(paused.deletion.status, 'blocked')
+  assert.equal(paused.deletion.resumeAfter, new Date(now + EXECUTION_DRAIN_MS).toISOString())
+  assert.deepEqual(h.records, before)
+  for (const secret of ['private-cleanup-authority', 'ciphertext', 'requestKeyHash', 'bindingDigest']) {
+    assert.ok(!JSON.stringify(paused).includes(secret))
+  }
+  now += 86400000
+  assert.equal((await listed.read()).customers[0].deletion.overdue, true)
+  for (const update of [
+    { connection: { ...saved.data.connection, tenantId: 'foreign-tenant-identity' } },
+    { jobId: randomUUID() }
+  ]) {
+    const stored = h.records.get(journal.key(ORG_A))
+    h.records.set(journal.key(ORG_A), { ...stored, body: JSON.stringify({ ...saved.data, ...update }) })
+    await assert.rejects(listed.read(), { code: 'CUSTOMER_LIST_INCONSISTENT' })
+  }
+})
+
+test('completed removal drops the old customer row and its retained receipt cannot mark a new registration as deleting', async () => {
+  const h = storage()
+  const pending = await h.registry.beginConnection(input())
+  const active = await h.registry.activateConnection(ORG_A, pending.connectionId)
+  const completedAt = Date.now()
+  await new DeletionStore(h.registry).save({
+    version: 1, environment: h.registry.environment, organizationId: ORG_A,
+    host: active.host, bindingDigest: receiptBinding(h.registry.environment, active),
+    jobId: randomUUID(), phase: 'completed', completedAt, expiresAt: completedAt + 30 * 86400000
+  })
+  h.records.delete(h.registry.organizationKey(ORG_A))
+  h.records.delete(h.registry.customerKey(active.customerId))
+  const listed = listing(h)
+  assert.deepEqual((await listed.read()).customers, [])
+  const replacement = await h.registry.beginConnection(input())
+  await h.registry.activateConnection(ORG_A, replacement.connectionId)
+  const row = (await listed.read()).customers[0]
+  assert.notEqual(row.connectionId, active.connectionId)
+  assert.equal(row.connectionStatus, 'active')
+  assert.equal(row.offboarding, null)
+  assert.equal(row.deletion, null)
 })
 
 test('customer listing counts unexpired stored sessions, not unique users, and isolates full connection bindings', async () => {

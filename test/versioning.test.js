@@ -20,18 +20,21 @@ const ready = { isApprovalActive: true, isEsmAsset: true, frameSyncStatus: true,
 function harness (initialApproval = ready, actor = 'requester@AdobeID') {
   let currentApproval = initialApproval
   let currentVersionID = 'version-1'
+  let versionDetails = {}
   let failDelete = false
   let failRead = false
   let denyDelete = false
   let nextApproval
   const calls = []
   const storage = new MemoryStore()
-  const rest = async (method, path, query, body) => {
-    calls.push({ method, path, query, body })
+  const rest = async (method, path, query, body, timeout, version = config.version) => {
+    calls.push({ method, path, query, body, timeout, version })
     if (method === 'GET' && path.startsWith('DOCU/')) {
+      assert.equal(version, '22.0', 'The ESM version selector requires API v22')
       if (failRead && currentVersionID === 'version-2') throw new Error('Temporary read failure')
       return {
-      ID: path.slice(5), name: 'Campaign.png', currentVersionID, projectID: 'project', currentVersion: { version: currentVersionID === 'version-1' ? '1' : '2' }
+      ID: path.slice(5), name: 'Campaign.png', currentVersionID, projectID: 'project', currentVersion: { version: currentVersionID === 'version-1' ? '1' : '2' },
+      ...versionDetails
       }
     }
     if (path === 'PROJ/project') return { ID: 'project' }
@@ -64,6 +67,7 @@ function harness (initialApproval = ready, actor = 'requester@AdobeID') {
     service, calls, storage,
     setApproval: value => { currentApproval = value },
     setVersion: value => { currentVersionID = value },
+    setVersionDetails: value => { versionDetails = value },
     failDelete: () => { failDelete = true },
     failRead: value => { failRead = value },
     denyDelete: () => { denyDelete = true },
@@ -76,6 +80,32 @@ const attach = {
   operation: 'attachVersion', documentId: 'document', expectedVersionId: 'version-1',
   operationId: 'submission-1', submissionId: 'submission-1', projectId: 'project', uploadId: 'upload', jobId: 'job', fileName: 'Campaign.png'
 }
+
+test('ESM version display uses the zero-based system version, not a legacy label, in the same document GET', async () => {
+  const h = harness()
+  for (const [value, expected] of [['0', '1'], ['1', '2'], ['3', '4'], [4, '5']]) {
+    h.setVersionDetails({ isEsmAsset: true, lastVersionNum: '99',
+      currentVersion: { version: 'legacy-label', esmVersionID: value } })
+    const result = await h.service.handle({ operation: 'getVersionContext', documentId: 'document' })
+    assert.equal(result.version, expected)
+  }
+  const reads = h.calls.filter(call => call.method === 'GET' && call.path?.startsWith('DOCU/'))
+  assert.equal(reads.length, 4)
+  assert.ok(reads.every(call => call.version === '22.0'))
+  assert.ok(reads.every(call => call.query.fields.split(',').includes('currentVersion:esmVersionID')))
+  assert.ok(reads.every(call => !call.query.fields.includes('lastVersionNum') &&
+    !call.query.fields.split(',').includes('currentVersion:version')))
+  assert.equal(h.calls.some(call => call.method === 'POST'), false)
+})
+
+test('missing or malformed ESM versions remain unreported rather than falling back to a misleading label', async () => {
+  const h = harness()
+  for (const value of [undefined, null, '', ' ', '-1', '1.5', 'version-2', true, '9007199254740991']) {
+    h.setVersionDetails({ isEsmAsset: true, lastVersionNum: '1',
+      currentVersion: { version: '1', esmVersionID: value } })
+    assert.equal((await h.service.handle({ operation: 'getVersionContext', documentId: 'document' })).version, '')
+  }
+})
 
 test('only the exact authenticated subject, not a document owner or proxy actor, owns a pending request', async () => {
   assert.equal(sameRequester('requester@AdobeID', 'requester@AdobeID'), true)
@@ -161,18 +191,23 @@ test('attaches a DOCV to the existing document and repeats only the saved confir
   const writes = h.calls.filter(call => call.method === 'POST')
   assert.equal(writes.length, 1)
   assert.equal(writes[0].path, 'DOCV')
+  assert.equal(writes[0].version, '21.0')
   assert.deepEqual(writes[0].body.updates, { documentID: 'document', handle: 'temporary-handle', fileName: 'Campaign.png' })
   assert.ok(!JSON.stringify([...h.storage.records.values()]).includes('temporary-handle'))
 })
 
-test('preserves confirmed attachment IDs before secondary reads and reconciles without another write', async () => {
+test('trusts a successful DOCV response, commits one result and needs no post-write document GET', async t => {
   const h = harness()
+  const writes = t.mock.method(h.storage, 'write')
   h.failRead(true)
-  await assert.rejects(h.service.handle(attach), { code: 'VERSION_OUTCOME_UNKNOWN' })
+  assert.equal((await h.service.handle(attach)).currentVersionID, 'version-2')
   const evidence = await h.storage.read('operation', attach.operationId)
-  assert.equal(evidence.value.state, 'confirmed')
+  assert.equal(evidence.value.state, 'completed')
   assert.equal(evidence.value.result.ID, 'document')
   assert.equal(evidence.value.result.currentVersionID, 'version-2')
+  assert.deepEqual(writes.mock.calls.filter(call => call.arguments[0] === 'operation').map(call => call.arguments[2].state),
+    ['writing', 'completed'])
+  assert.equal(h.calls.filter(call => call.method === 'GET' && call.path === 'DOCU/document').length, 2)
   h.failRead(false)
   const operation = await h.service.handle({ operation: 'getVersionOperation', operationId: attach.operationId })
   assert.equal(operation.state, 'completed')
@@ -215,6 +250,17 @@ test('group saves reject stale revisions and preserve excluded documents without
   assert.equal(saved.revision, 1)
   await assert.rejects(h.service.handle(input), { code: 'VERSION_CONFLICT' })
   assert.equal(h.calls.some(call => call.method === 'DELETE'), false)
+})
+
+test('new document creation leaves version numbering to Workfront', async () => {
+  const h = harness()
+  const { documentId, expectedVersionId, ...input } = attach
+  await h.service.handle(input)
+  const writes = h.calls.filter(call => call.method === 'POST')
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].path, 'DOCU')
+  assert.deepEqual(writes[0].body.updates.currentVersion, { fileName: input.fileName })
+  assert.equal(Object.hasOwn(writes[0].body.updates, 'lastVersionNum'), false)
 })
 
 test('conditional persistent storage rejects concurrent writes rather than overwriting progress', async () => {

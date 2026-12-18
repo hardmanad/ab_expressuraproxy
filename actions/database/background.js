@@ -1,12 +1,15 @@
 const { createHash } = require('node:crypto')
+const createLogger = require('@adobe/aio-lib-core-logging')
 const { TenantRegistry } = require('../tenant-registry')
 const { COLLECTIONS } = require('./schema')
 const { bounded, processEvent, wakeAttachment, disposeUnrelated } = require('./events')
 const { withSelectedRepository } = require('./routing')
 const { ProxyError } = require('../approval-proxy/validation')
 const { readOne, decodeDatabaseRecord } = require('./repository')
+const { runScheduledJob } = require('../scheduled-job')
 
 async function runSweep (config, client, dependencies = {}) {
+  const logger = dependencies.logger ?? createLogger('database-background', { level: 'debug' })
   const files = dependencies.files ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
   const registry = dependencies.registry ?? new TenantRegistry(config, files, dependencies.fetch)
   const environment = createHash('sha256').update(config.ownerNamespace).digest('hex')
@@ -31,6 +34,12 @@ async function runSweep (config, client, dependencies = {}) {
   const journals = dependencies.job ? [] : await bounded((await client.collection(COLLECTIONS.journals)).find({
     ...eligible, 'value.kind': 'events', 'value.payload': { $exists: true }
   }).sort({ sweepAfter: 1, key: 1 }).limit(25))
+  logger.debug(JSON.stringify({
+    event: 'database.recovery.selected', requestId: dependencies.requestId,
+    operation: dependencies.job ? 'process' : 'sweep',
+    events: events.length, outbox: outbox.length, writers: writers.length,
+    cleanup: cleanup.length, unrelated: unrelated.length, journals: journals.length
+  }))
   const result = { processed: 0, matched: 0, paused: 0, failed: 0, schedulingFailed: 0, disposed: 0,
     journalPayloadsRedacted: 0, failureCodes: {}, enrollmentRecovered: 0, writerClaimsRecovered: 0,
     cleanupConnections: 0, cleanupPaused: 0, cleanupInspected: 0, stagingDeleted: 0, stagingFailed: 0,
@@ -54,7 +63,7 @@ async function runSweep (config, client, dependencies = {}) {
               result.cleanupPaused++
               return
             }
-            await cleanupReservations(config, context, repository, files, dependencies.storageFetch ?? dependencies.fetch, result)
+            await cleanupReservations(config, context, repository, files, dependencies.storageFetch ?? dependencies.fetch, result, logger, dependencies.requestId)
             return
           }
           if (kind === 'journal') {
@@ -114,7 +123,14 @@ async function runSweep (config, client, dependencies = {}) {
         result.failed++
         const code = error instanceof ProxyError ? error.code : 'RECOVERY_UNCONFIRMED'
         result.failureCodes[code] = (result.failureCodes[code] ?? 0) + 1
-        try { await scheduleFailure(client, kind, row) } catch { result.schedulingFailed++ }
+        logger.error(JSON.stringify({ event: 'database.recovery.item_failed', requestId: dependencies.requestId, kind, code }))
+        try { await scheduleFailure(client, kind, row) } catch (failure) {
+          result.schedulingFailed++
+          logger.error(JSON.stringify({
+            event: 'database.recovery.scheduling_failed', requestId: dependencies.requestId, kind,
+            code: failure instanceof ProxyError ? failure.code : 'DATABASE_RETRY_UNCONFIRMED'
+          }))
+        }
       }
     }
   }
@@ -141,7 +157,7 @@ async function scheduleCleanup (repository, cursor, delay = 60000) {
   throw new ProxyError(409, 'DATABASE_CLEANUP_BUSY', 'Staging cleanup scheduling changed concurrently.')
 }
 
-async function cleanupReservations (config, context, repository, files, fetch, result) {
+async function cleanupReservations (config, context, repository, files, fetch, result, logger, requestId) {
   const control = await repository.read('controls', 'authority')
   const slots = control.value.reservations
   const cursor = control.value.cleanupCursor ?? ''
@@ -160,6 +176,7 @@ async function cleanupReservations (config, context, repository, files, fetch, r
       result.stagingFailed++
       const code = error instanceof ProxyError ? error.code : 'STAGING_CLEANUP_UNCONFIRMED'
       result.failureCodes[code] = (result.failureCodes[code] ?? 0) + 1
+      logger.error(JSON.stringify({ event: 'database.recovery.staging_failed', requestId, code }))
     }
   }
   const current = await repository.read('controls', 'authority')
@@ -206,9 +223,10 @@ async function scheduleFailure (client, kind, row) {
 }
 
 function createAction (config, dependencies = {}) {
-  return async params => {
+  return params => runScheduledJob('database-background', dependencies, async ({ logger, requestId }) => {
     try {
-      const { clean, databaseSession: injectedSession } = require('./routing').runtimeInputs(params, config, true)
+      const selected = config ?? require('../workfront-proxy/config.json')
+      const { clean, databaseSession: injectedSession } = require('./routing').runtimeInputs(params, selected, true)
       const databaseSession = dependencies.databaseSession ?? injectedSession
       const process = clean.operation === 'process'
       if (process) {
@@ -216,15 +234,15 @@ function createAction (config, dependencies = {}) {
             ['organizationId', 'tenantId', 'connectionId'].some(key => typeof clean[key] !== 'string')) throw new Error('Private processor input invalid')
       } else if (Object.keys(clean).length && !(Object.keys(clean).length === 1 && clean.operation === 'sweep') &&
         !(Object.keys(clean).length === 2 && clean.minutes === 1 && clean.trigger_payload === '{}')) throw new Error('Private sweep input invalid')
-      return await databaseSession(client => runSweep(config, client, { ...dependencies, ...(process ? { job: clean } : {}) }))
+      return await databaseSession(client => runSweep(selected, client, { ...dependencies, logger, requestId, ...(process ? { job: clean } : {}) }))
     } catch (error) {
       return { error: { code: error instanceof ProxyError ? error.code : 'DATABASE_SWEEP_UNAVAILABLE',
         message: error instanceof ProxyError ? error.message : 'Database recovery could not complete. Accepted jobs remain durable.',
         ...(error instanceof ProxyError && error.cleanupFailure ? { cleanupFailure: error.cleanupFailure } : {}) } }
     }
-  }
+  })
 }
 
 exports.runSweep = runSweep
 exports.createAction = createAction
-exports.main = params => createAction(require('../workfront-proxy/config.json'))(params)
+exports.main = params => createAction()(params)

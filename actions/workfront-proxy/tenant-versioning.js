@@ -2,6 +2,7 @@ const { createHash } = require('node:crypto')
 const { ProxyError } = require('./validation')
 const { UUID } = require('./storage')
 const { validate, createVersioningService } = require('./versioning')
+const { time } = require('../timing')
 
 const ID = /^[a-fA-F0-9]{32}$/
 const HASH = /^[a-f0-9]{64}$/
@@ -90,7 +91,9 @@ class TenantVersionStore {
 
   async write (kind, identifier, value, etag) {
     const storage = await this.uploads.storage()
-    if (storage.writeVersionRecord) return storage.writeVersionRecord(kind, identifier, value, etag, this.owner)
+    if (storage.writeVersionRecord) {
+      return (await storage.writeVersionRecord(kind, identifier, value, etag, this.owner)).revision
+    }
     return storage.edit(data => {
       const records = data.versioning ??= { group: [], operation: [], target: [] }
       const entries = records[kind]
@@ -103,7 +106,33 @@ class TenantVersionStore {
       const entry = { id: identifier, owner: this.owner, value }
       if (index < 0) entries.push(entry)
       else entries[index] = entry
+      return digest(entry)
     }, { admission: kind === 'group' || value.state === 'writing' })
+  }
+
+  async completeAttachment (input, operation, operationETag, targetETag) {
+    const storage = await this.uploads.storage()
+    if (storage.writeVersionRecord) {
+      await time('attachment.confirm-operation', () => this.write('operation', input.operationId, operation, operationETag))
+      await time('attachment.track', () => this.uploads.confirmVersionAttachment(operation.result, input.submissionId))
+      if (input.documentId) {
+        await time('attachment.complete-target', () => this.write('target', input.documentId,
+          { operationId: input.operationId, state: 'completed' }, targetETag))
+      }
+      return
+    }
+    return time('attachment.complete-checkpoint', () => storage.edit(data => {
+      const saved = data.versioning?.operation.find(item => item.id === input.operationId && item.owner === this.owner)
+      if (!saved || digest(saved) !== operationETag || saved.value.state !== 'writing' ||
+          saved.value.kind !== 'attachVersion' || operation.owner !== this.owner ||
+          saved.value.fingerprint !== operation.fingerprint) throw conflict()
+      const target = input.documentId ? data.versioning.target.find(item => item.id === input.documentId) : undefined
+      if (input.documentId && (!target || target.owner !== this.owner || digest(target) !== targetETag ||
+          target.value.operationId !== input.operationId || target.value.state !== 'writing')) throw conflict()
+      this.uploads.confirmVersionAttachmentInLedger(data, operation.result, input.submissionId)
+      saved.value = operation
+      if (target) target.value = { operationId: input.operationId, state: 'completed' }
+    }))
   }
 }
 
@@ -120,7 +149,7 @@ function createTenantVersioningService (config, context, dependencies) {
     async handle (input) {
       validateTenantInput(input)
       await uploads.assertActiveConnection()
-      return service.handle(input)
+      return time('versioning.operation', () => service.handle(input))
     }
   }
 }

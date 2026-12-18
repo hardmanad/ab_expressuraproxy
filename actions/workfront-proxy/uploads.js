@@ -1,10 +1,11 @@
-const { randomUUID } = require('node:crypto')
+const { randomUUID, createHash } = require('node:crypto')
 const { Readable } = require('node:stream')
 const { readBody } = require('../approval-proxy/transport')
 const { UploadStore, objectKey, UUID } = require('./storage')
 const { ProxyError, validateToken } = require('./validation')
 const { requireSingleTenant } = require('../tenancy')
 const { serviceMode } = require('../approval-proxy/validation')
+const { time, setTimingContext } = require('../timing')
 
 const WORKER_LIMIT_MS = 600000
 
@@ -21,7 +22,13 @@ function settings (config) {
       value.contentTypes.some(type => typeof type !== 'string' || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(type))) {
     throw new ProxyError(500, 'CONFIGURATION_ERROR', 'Upload limits, expiry, retention, quotas and content types must be configured.')
   }
-  return value
+  const maxConcurrentPerUser = value.maxConcurrentPerUser === undefined ? 1 : value.maxConcurrentPerUser
+  const maxConcurrentPerTenant = value.maxConcurrentPerTenant === undefined ? 2 : value.maxConcurrentPerTenant
+  if (!Number.isInteger(maxConcurrentPerUser) || maxConcurrentPerUser < 1 ||
+      !Number.isInteger(maxConcurrentPerTenant) || maxConcurrentPerTenant < maxConcurrentPerUser || maxConcurrentPerTenant > 50) {
+    throw new ProxyError(500, 'CONFIGURATION_ERROR', 'Upload concurrency must use integer limits of 1 <= per-user <= per-tenant <= 50.')
+  }
+  return { ...value, maxConcurrentPerUser, maxConcurrentPerTenant }
 }
 
 function owned (data, owner, id, job = false) {
@@ -42,6 +49,7 @@ function jobData (record) {
   }
   if (record.state === 'completed') result.handle = record.handle
   if (record.error) result.error = record.error
+  if (record.attachment) result.attachment = record.attachment
   return result
 }
 
@@ -90,6 +98,10 @@ function createUploadService (config, dependencies = {}) {
   }
 
   async function authorize (revision) {
+    return time('upload.authorize', () => checkAuthorization(revision))
+  }
+
+  async function checkAuthorization (revision) {
     if (!tenant) return undefined
     if (typeof tenant.authorize !== 'function') {
       throw new ProxyError(409, 'TENANT_SUBMISSION_NOT_READY', 'Tenant submissions remain disabled until all readiness services are available.')
@@ -107,21 +119,25 @@ function createUploadService (config, dependencies = {}) {
   }
 
   async function readUpload (storage, owner, id, job = false) {
-    return storage.getUpload ? storage.getUpload(owner, id, job) : owned((await storage.read()).data, owner, id, job)
+    return time('upload.metadata-read', async () =>
+      storage.getUpload ? storage.getUpload(owner, id, job) : owned((await storage.read()).data, owner, id, job))
   }
 
   async function updateUpload (storage, owner, id, change, options = {}) {
-    if (storage.updateUpload) return storage.updateUpload(owner, id, change, options)
-    return storage.edit(data => {
-      const item = owner === undefined ? data.uploads.find(value => value.uploadId === id) : owned(data, owner, id, options.job)
-      if (!item) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The job was not found.')
-      return change(item)
-    }, options)
+    return time('upload.metadata-update', () => {
+      if (storage.updateUpload) return storage.updateUpload(owner, id, change, options)
+      return storage.edit(data => {
+        const item = owner === undefined ? data.uploads.find(value => value.uploadId === id) : owned(data, owner, id, options.job)
+        if (!item) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The job was not found.')
+        return change(item)
+      }, options)
+    })
   }
 
   async function capability (storage, owner, id, lease) {
     const record = await updateUpload(storage, owner, id, item => {
       expired(item)
+      if (item.inlineDigest) throw new ProxyError(409, 'UPLOAD_SOURCE_CONFLICT', 'Inline allocations cannot issue staging capabilities.')
       if (tenant && item.readinessRevision !== lease.revision) {
         throw new ProxyError(409, 'TENANT_READINESS_CHANGED', 'Submission readiness changed. Keep this upload reference.')
       }
@@ -147,6 +163,12 @@ function createUploadService (config, dependencies = {}) {
   }
 
   async function handle (input, owner, token) {
+    setTimingContext({ submissionId: input.submissionId, uploadId: input.uploadId,
+      transferId: input.transferId, jobId: input.jobId })
+    return time('upload.operation', () => handleOperation(input, owner, token))
+  }
+
+  async function handleOperation (input, owner, token) {
     if (!/^[a-f0-9]{64}$/.test(owner)) throw new ProxyError(503, 'IMS_PRINCIPAL_UNAVAILABLE', 'A verified individual owner is required.')
     if (tenant && owner !== tenant.context.owner) throw new ProxyError(403, 'UPLOAD_NOT_OWNED', 'The upload belongs to another verified individual.')
     if (tenant && input.operation === 'finishUpload' && input.tokenType !== 'Bearer') {
@@ -155,42 +177,17 @@ function createUploadService (config, dependencies = {}) {
     const lease = ['prepareUpload', 'refreshUpload', 'finishUpload'].includes(input.operation) ? await authorize() : undefined
     const storage = await store()
     if (input.operation === 'prepareUpload') {
-      const id = randomUUID()
-      let created = true
-      const allocation = storage.allocateUpload ? await storage.allocateUpload(owner, input, lease, limits) : null
-      if (allocation) created = allocation.created
-      const record = allocation?.record ?? await storage.edit(data => {
-        const existing = data.uploads.find(item => item.owner === owner && item.submissionId === input.submissionId)
-        if (existing) {
-          if (existing.fileName !== input.fileName || existing.sizeBytes !== input.sizeBytes || existing.contentType !== input.contentType) {
-            throw new ProxyError(409, 'UPLOAD_SUBMISSION_CONFLICT', 'submissionId was already used for different file metadata.')
-          }
-          created = false
-          return existing
-        }
-        const userBytes = data.uploads.filter(item => item.owner === owner).reduce((sum, item) => sum + item.sizeBytes, 0)
-        const orgBytes = data.uploads.reduce((sum, item) => sum + item.sizeBytes, 0)
-        if (data.uploads.length >= 50 || userBytes + input.sizeBytes > limits.userBytes || orgBytes + input.sizeBytes > limits.orgBytes) {
-          throw new ProxyError(507, 'STORAGE_QUOTA_EXCEEDED', 'Staging allocation or reserved-byte quota is full. Clean up previous allocations.')
-        }
-        const item = {
-          uploadId: id, owner, submissionId: input.submissionId, fileName: input.fileName,
-          contentType: input.contentType, sizeBytes: input.sizeBytes, state: 'open',
-          expiresAt: Date.now() + limits.allocationSeconds * 1000,
-          retainUntil: Date.now() + limits.retentionSeconds * 1000,
-          ...(tenant ? { readinessRevision: lease.revision } : {})
-        }
-        data.uploads.push(item)
-        return item
-      }, { admission: Boolean(tenant) })
-      return { statusCode: created ? 201 : 200, data: await capability(storage, owner, record.uploadId, lease) }
+      const { created, record } = await allocate(storage, owner, input, lease)
+      return { statusCode: created ? 201 : 200,
+        data: await time('upload.capability', () => capability(storage, owner, record.uploadId, lease)) }
     }
     if (input.operation === 'refreshUpload') return { statusCode: 200, data: await capability(storage, owner, input.uploadId, lease) }
     if (input.operation === 'getUploadStatus') {
-      const record = await updateUpload(storage, owner, input.jobId, item => {
-        const stale = (item.state === 'queued' && Date.now() > item.queuedAt + WORKER_LIMIT_MS) ||
-          (item.state === 'uploading' && Date.now() > item.startedAt + WORKER_LIMIT_MS + 120000)
-        if (stale) {
+      const stale = item => (item.state === 'queued' && Date.now() > item.queuedAt + WORKER_LIMIT_MS) ||
+        (item.state === 'uploading' && Date.now() > item.startedAt + WORKER_LIMIT_MS + 120000)
+      let record = await readUpload(storage, owner, input.jobId, true)
+      if (stale(record)) record = await updateUpload(storage, owner, input.jobId, item => {
+        if (stale(item)) {
           item.state = 'outcomeUnknown'
           item.error = { code: 'UPLOAD_WORKER_STALE', message: 'The worker did not confirm completion. Reconcile before another upload.', reconciliationRequired: true, retryable: false }
         }
@@ -222,6 +219,7 @@ function createUploadService (config, dependencies = {}) {
       throw new ProxyError(500, 'CONFIGURATION_ERROR', 'Runtime credentials are required for private worker invocation.')
     }
     const current = await readUpload(storage, owner, input.uploadId)
+    if (current.inlineDigest) throw new ProxyError(409, 'UPLOAD_SOURCE_CONFLICT', 'Inline allocations cannot dispatch staged transfers.')
     if (current.jobId && (!storage.claimDispatch || current.transferId !== input.transferId || current.dispatchConfirmed)) {
       return existingJob(current, input.transferId)
     }
@@ -229,36 +227,22 @@ function createUploadService (config, dependencies = {}) {
     let record = current
     if (!current.jobId) {
       expired(current)
-      const props = await storage.properties(input.uploadId)
+      const props = await time('upload.staging-verify', () => storage.properties(input.uploadId))
       if (props.sizeBytes !== current.sizeBytes) throw new ProxyError(409, 'UPLOAD_SIZE_MISMATCH', 'Actual staging size does not match sizeBytes.')
-      record = storage.queueUpload ? await storage.queueUpload(owner, input, props, jobId, lease) : await storage.edit(data => {
-      const item = owned(data, owner, input.uploadId)
-      expired(item)
-      if (item.jobId) return item
-      if (item.state !== 'open') throw new ProxyError(409, 'UPLOAD_CLOSED', 'The allocation is not open.')
-      if (tenant) {
-        if (item.readinessRevision !== lease.revision) throw new ProxyError(409, 'TENANT_READINESS_CHANGED', 'Submission readiness changed. Keep this upload reference.')
-        const active = data.uploads.filter(value => ['queued', 'uploading'].includes(value.state) ||
-          (value.state === 'outcomeUnknown' && Date.now() < (value.startedAt ?? value.queuedAt) + WORKER_LIMIT_MS + 120000))
-        if (active.length >= 2 || active.some(value => value.owner === owner)) {
-          throw new ProxyError(429, 'TENANT_UPLOAD_BUSY', 'An upload is already running for this user, or the connection execution limit is full.')
-        }
-      }
-      Object.assign(item, { jobId, transferId: input.transferId, sourceETag: props.etag, state: 'queued', queuedAt: Date.now(), dispatchConfirmed: false })
-      return item
-      }, { admission: Boolean(tenant) })
+      record = await queue(storage, owner, input, props, jobId, lease)
     }
     if (storage.claimDispatch) {
       jobId = record.jobId
       if (!await storage.claimDispatch(owner, input.uploadId, jobId)) return existingJob(await readUpload(storage, owner, input.uploadId), input.transferId)
     }
     if (record.jobId !== jobId) return existingJob(record, input.transferId)
+    setTimingContext(record)
     if (tenant) await tenant.assertActiveConnection()
     try {
-      await dispatch({ uploadId: input.uploadId, jobId, tokenType: input.tokenType, accessToken: token,
+      await time('upload.dispatch', () => dispatch({ uploadId: input.uploadId, jobId, tokenType: input.tokenType, accessToken: token,
         ...(tenant ? { tenant: {
           organizationId: tenant.context.organizationId, tenantId: tenant.context.tenantId, connectionId: tenant.context.connectionId
-        } } : {}) })
+        } } : {}) }))
       await updateUpload(storage, owner, input.uploadId, item => {
         if (item.jobId === jobId) item.dispatchConfirmed = true
       })
@@ -275,26 +259,114 @@ function createUploadService (config, dependencies = {}) {
     return { statusCode: 202, data: { uploadId: input.uploadId, jobId, state: 'queued', statusOperation: 'getUploadStatus' } }
   }
 
+  async function allocate (storage, owner, input, lease) {
+    if (storage.allocateUpload) {
+      const allocation = await time('upload.allocate', () => storage.allocateUpload(owner, input, lease, limits))
+      setTimingContext(allocation.record)
+      return allocation
+    }
+    let created = true
+    const record = await time('upload.allocate', () => storage.edit(data => {
+      const existing = data.uploads.find(item => item.owner === owner && item.submissionId === input.submissionId)
+      if (existing) {
+        if (existing.fileName !== input.fileName || existing.sizeBytes !== input.sizeBytes || existing.contentType !== input.contentType ||
+            (tenant && storage.metadataDigest(existing) !== storage.metadataDigest(input))) {
+          throw new ProxyError(409, 'UPLOAD_SUBMISSION_CONFLICT', 'submissionId was already used for different file metadata.')
+        }
+        created = false
+        return existing
+      }
+      const userBytes = data.uploads.filter(item => item.owner === owner).reduce((sum, item) => sum + item.sizeBytes, 0)
+      const orgBytes = data.uploads.reduce((sum, item) => sum + item.sizeBytes, 0)
+      if (data.uploads.length >= 50 || userBytes + input.sizeBytes > limits.userBytes || orgBytes + input.sizeBytes > limits.orgBytes) {
+        throw new ProxyError(507, 'STORAGE_QUOTA_EXCEEDED', 'Staging allocation or reserved-byte quota is full. Clean up previous allocations.')
+      }
+      const item = {
+        uploadId: randomUUID(), owner, submissionId: input.submissionId, fileName: input.fileName,
+        contentType: input.contentType, sizeBytes: input.sizeBytes, state: 'open',
+        ...(input.attachment ? { attachment: input.attachment } : {}),
+        ...(input.inlineDigest ? { inlineDigest: input.inlineDigest } : {}),
+        expiresAt: Date.now() + limits.allocationSeconds * 1000,
+        retainUntil: Date.now() + limits.retentionSeconds * 1000,
+        ...(tenant ? { readinessRevision: lease.revision } : {})
+      }
+      data.uploads.push(item)
+      return item
+    }, { admission: Boolean(tenant) }))
+    setTimingContext(record)
+    return { created, record }
+  }
+
+  async function queue (storage, owner, input, props, jobId, lease) {
+    return time('upload.queue', () => storage.queueUpload
+      ? storage.queueUpload(owner, input, props, jobId, lease) : storage.edit(data => {
+      const item = owned(data, owner, input.uploadId)
+      expired(item)
+      if (item.jobId) return item
+      if (item.state !== 'open') throw new ProxyError(409, 'UPLOAD_CLOSED', 'The allocation is not open.')
+      if (tenant) {
+        if (item.readinessRevision !== lease.revision) throw new ProxyError(409, 'TENANT_READINESS_CHANGED', 'Submission readiness changed. Keep this upload reference.')
+        const active = data.uploads.filter(value => ['queued', 'uploading'].includes(value.state) ||
+          (value.state === 'outcomeUnknown' && Date.now() < (value.startedAt ?? value.queuedAt) + WORKER_LIMIT_MS + 120000))
+        if (active.length >= limits.maxConcurrentPerTenant ||
+            active.filter(value => value.owner === owner).length >= limits.maxConcurrentPerUser) {
+          throw new ProxyError(429, 'TENANT_UPLOAD_BUSY', 'The user or connection upload execution limit is full.')
+        }
+      }
+      Object.assign(item, { jobId, transferId: input.transferId, sourceETag: props.etag, state: 'queued', queuedAt: Date.now(), dispatchConfirmed: false })
+      return item
+      }, { admission: Boolean(tenant) }))
+  }
+
   function existingJob (record, transferId) {
     if (record.transferId !== transferId) throw new ProxyError(409, 'UPLOAD_TRANSFER_CONFLICT', 'This allocation already has a different transfer.')
     if (!record.dispatchConfirmed) throw new ProxyError(409, 'UPLOAD_DISPATCH_UNCONFIRMED', 'Dispatch is in progress or uncertain. Poll getUploadStatus; do not dispatch again.', { jobId: record.jobId, reconciliationRequired: record.state === 'outcomeUnknown' })
     return { statusCode: 200, data: jobData(record) }
   }
 
-  async function runWorker (input) {
+  async function runInline (input, owner, token) {
+    if (!tenant || owner !== tenant.context.owner || input.tokenType !== 'Bearer') {
+      throw new ProxyError(403, 'WORKFRONT_IDENTITY_MISMATCH', 'Inline uploads require the verified tenant principal.')
+    }
+    validateToken(token)
+    const bytes = Buffer.from(input.contentBase64, 'base64')
+    const inlineDigest = createHash('sha256').update(bytes).digest('hex')
+    const lease = await authorize()
+    const storage = await store()
+    let { record } = await allocate(storage, owner, { ...input, inlineDigest }, lease)
+    if (!record.jobId) {
+      expired(record)
+      record = await queue(storage, owner, { uploadId: record.uploadId, transferId: input.submissionId },
+        { etag: inlineDigest }, randomUUID(), lease)
+    }
+    setTimingContext(record)
+    const outcome = await runWorker({
+      uploadId: record.uploadId, jobId: record.jobId, tokenType: 'Bearer', accessToken: token
+    }, bytes)
+    return { ...outcome, uploadId: record.uploadId, submissionId: record.submissionId }
+  }
+
+  async function runWorker (input, inlineBytes) {
     if (Object.keys(input).some(key => !['uploadId', 'jobId', 'tokenType', 'accessToken'].includes(key)) ||
         !UUID.test(input.uploadId ?? '') || !UUID.test(input.jobId ?? '') || !['Bearer', 'sessionID'].includes(input.tokenType)) {
       throw new ProxyError(400, 'INVALID_INPUT', 'Invalid private worker input.')
     }
     validateToken(input.accessToken)
+    setTimingContext(input)
     if (tenant) {
       if (input.tokenType !== 'Bearer') throw new ProxyError(403, 'WORKFRONT_IDENTITY_MISMATCH', 'Tenant workers require an individual IMS grant.')
-      await tenant.verifyWorker(input.accessToken)
+      if (inlineBytes === undefined) await time('worker.identity', () => tenant.verifyWorker(input.accessToken))
     }
     const storage = await store()
     const record = await updateUpload(storage, tenant?.context.owner, input.uploadId, item => {
       if (item.jobId !== input.jobId) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The job was not found.')
       if (tenant && item.owner !== tenant.context.owner) throw new ProxyError(403, 'UPLOAD_NOT_OWNED', 'The worker principal does not own this job.')
+      if (item.inlineDigest !== undefined
+        ? !Buffer.isBuffer(inlineBytes) || inlineBytes.length !== item.sizeBytes ||
+          createHash('sha256').update(inlineBytes).digest('hex') !== item.inlineDigest
+        : inlineBytes !== undefined) {
+        throw new ProxyError(409, 'UPLOAD_SOURCE_CONFLICT', 'The transfer source does not match this allocation.')
+      }
       if (item.state !== 'queued') return null
       if (Date.now() > item.queuedAt + WORKER_LIMIT_MS) throw new ProxyError(409, 'UPLOAD_WORKER_STALE', 'The queued job has expired.')
       item.state = 'uploading'
@@ -302,16 +374,18 @@ function createUploadService (config, dependencies = {}) {
       return { ...item }
     }, { admission: Boolean(tenant) })
     if (!record) return { jobId: input.jobId, claimed: false }
+    setTimingContext({ ...record, queueWaitMs: Math.max(0, record.startedAt - record.queuedAt) })
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), limits.workerMs)
+    const timer = setTimeout(() => controller.abort(), inlineBytes === undefined ? limits.workerMs : Math.min(limits.workerMs, 30000))
     let stream
     let body
     let attempted = false
     let outcome
     try {
       await authorize(record.readinessRevision)
-      await storage.seal(record, controller.signal)
-      stream = await storage.files.createReadStream(keyOf(record.uploadId, 'sealed'))
+      if (inlineBytes === undefined) await time('upload.seal', () => storage.seal(record, controller.signal))
+      stream = await time('upload.stream-open', () => inlineBytes === undefined
+        ? storage.files.createReadStream(keyOf(record.uploadId, 'sealed')) : Readable.from([inlineBytes]))
       stream.on('error', () => controller.abort())
       controller.signal.addEventListener('abort', () => stream.destroy(new Error('Transfer deadline exceeded')), { once: true })
       controller.signal.throwIfAborted()
@@ -335,18 +409,18 @@ function createUploadService (config, dependencies = {}) {
       body = Readable.from(multipart())
       body.on('error', () => controller.abort())
       if (tenant) {
-        await tenant.verifyWorker(input.accessToken)
+        await time('worker.identity-recheck', () => tenant.verifyWorker(input.accessToken, true))
         await authorize(record.readinessRevision)
         controller.signal.throwIfAborted()
       }
       attempted = true
-      const response = await fetch(`https://${config.host}/attask/api/v${config.version}/upload`, {
+      const response = await time('upload.workfront-transfer', () => fetch(`https://${config.host}/attask/api/v${config.version}/upload`, {
         method: 'POST', headers: {
           Accept: 'application/json', 'Content-Type': 'multipart/form-data; boundary=' + boundary,
           'Content-Length': String(head.length + record.sizeBytes + tail.length),
           ...(input.tokenType === 'Bearer' ? { Authorization: 'Bearer ' + input.accessToken } : { SessionID: input.accessToken })
         }, body, duplex: 'half', signal: controller.signal, redirect: 'manual', credentials: 'omit'
-      })
+      }))
       if (response.status < 200 || response.status >= 300) {
         await response.body?.cancel()
         if (response.status >= 400 && response.status < 500 && response.status !== 408) {
@@ -354,7 +428,7 @@ function createUploadService (config, dependencies = {}) {
         }
         throw new Error('Unconfirmed Workfront upload')
       }
-      const result = JSON.parse(await readBody(response, 64 * 1024))
+      const result = await time('upload.workfront-response', async () => JSON.parse(await readBody(response, 64 * 1024)))
       if (result && typeof result === 'object' && Object.hasOwn(result, 'error')) {
         throw new ProxyError(400, 'WORKFRONT_UPLOAD_REJECTED', 'Workfront rejected the upload.', { upstreamStatus: response.status })
       }
@@ -419,7 +493,15 @@ function createUploadService (config, dependencies = {}) {
     return { deleted }
   }
 
-  return { handle, runWorker, cleanup, authorize }
+  async function recordAttachmentError (uploadId, jobId, error) {
+    await updateUpload(await store(), tenant.context.owner, uploadId, item => {
+      if (item.jobId !== jobId || item.state !== 'completed' || !item.attachment) {
+        throw new ProxyError(409, 'UPLOAD_STATE_CONFLICT', 'Attachment failure could not be recorded.')
+      }
+      item.error = error
+    })
+  }
+  return { handle, runWorker, runInline, cleanup, authorize, recordAttachmentError }
 }
 
 module.exports = { createUploadService, settings, dispatchWorker, WORKER_LIMIT_MS }

@@ -6,7 +6,8 @@ const { validateInvocation } = require('../approval-proxy/authentication')
 const { SessionStore, TenantSessionStore, unavailable } = require('./storage')
 const { findTenantConnection, tenantDescriptor } = require('../tenancy')
 const { connectionIsValid, WORKFRONT_HOST } = require('../tenant-registry')
-const { verifyWorkfrontIdentity, assertRegisteredBinding } = require('../workfront-proxy/tenant-setup')
+const { verifyWorkfrontIdentity, assertRegisteredBinding,
+  registerWorkfrontConnection, provisionWorkfrontConnection } = require('../workfront-proxy/tenant-setup')
 
 const SCOPES = ['additional_info.roles', 'offline_access', 'additional_info.projectedProductContext', 'profile', 'openid']
 const IMS_PLATFORM_SCOPES = new Set(['AdobeID'])
@@ -186,11 +187,27 @@ function createService (config, dependencies = {}) {
       }
       const operation = tenantOperation ? input.operation.slice(0, -6) : input.operation
       const store = await storage()
-      if (operation === 'exchange') {
+      if (operation === 'exchange' || operation === 'setup') {
         const token = await tokenRequest({
           grant_type: 'authorization_code', code: input.code, code_verifier: input.codeVerifier,
           redirect_uri: input.redirectUri, scope: SCOPES.join(',')
         }, credentials)
+        if (operation === 'setup') {
+          const setupConfig = config.tenantSetup
+          if (!setupConfig || setupConfig.serviceMode !== 'multiTenant' ||
+              setupConfig.ownerNamespace !== config.ownerNamespace ||
+              !setupConfig.tenantIdentity?.clientIds?.includes(config.clientId)) {
+            throw error(503, 'TENANT_SETUP_UNAVAILABLE', 'Organization setup is not configured for this service workspace.')
+          }
+          const setupHeaders = { authorization: `Bearer ${token.accessToken}` }
+          const services = dependencies.identityServices?.(setupHeaders) ??
+            require('../workfront-proxy').createIdentityServices(setupHeaders, setupConfig, fetch, randomUUID())
+          const verified = await verifyWorkfrontIdentity(setupHeaders, input.host, setupConfig, services, true)
+          const connection = await registerWorkfrontConnection(setupConfig, verified, dependencies)
+          assertRegisteredBinding(connection, verified)
+          await provisionWorkfrontConnection(setupConfig, connection, services.session?.sessionID,
+            credentials.key.toString('hex'), { ...dependencies, fetch })
+        }
         const { owner, tenant } = await verifyTokenOwner(token, undefined, input.host)
         const bound = binding(owner, headers.origin, tenant)
         const sessionId = randomBytes(32).toString('base64url')

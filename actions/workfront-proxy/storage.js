@@ -1,8 +1,20 @@
+const { AsyncLocalStorage } = require('node:async_hooks')
 const { readBody } = require('../approval-proxy/transport')
 const { ProxyError } = require('./validation')
+const { time } = require('../timing')
 
 const INDEX = 'workfront-proxy/control/uploads.json'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const capabilityCaches = new AsyncLocalStorage()
+const CAPABILITY_REFRESH_MS = 10000
+
+function withStorageCapabilityCache (work) {
+  return capabilityCaches.getStore() ? work() : capabilityCaches.run(new WeakMap(), work)
+}
+
+function capabilityKey (key, permissions, seconds, urlType) {
+  return JSON.stringify([key, permissions, seconds, urlType])
+}
 
 function objectKey (id, kind) {
   if (!UUID.test(id) || !['staging', 'sealed'].includes(kind)) {
@@ -22,7 +34,33 @@ class UploadStore {
   }
 
   async capability (key, permissions, seconds = 60, urlType = 'external') {
-    const url = await this.files.generatePresignURL(key, { permissions, expiryInSeconds: seconds, urlType })
+    const caches = urlType === 'internal' ? capabilityCaches.getStore() : undefined
+    if (!caches) return this.signCapability(key, permissions, seconds, urlType)
+    let cache = caches.get(this.files)
+    if (!cache) {
+      cache = new Map()
+      caches.set(this.files, cache)
+    }
+    const id = capabilityKey(key, permissions, seconds, urlType)
+    const cached = cache.get(id)
+    if (cached && (cached.expiresAt === undefined || cached.expiresAt > Date.now() + CAPABILITY_REFRESH_MS)) {
+      return { ...await time('storage.capability-reuse', () => cached.promise) }
+    }
+    const entry = {}
+    entry.promise = this.signCapability(key, permissions, seconds, urlType).then(capability => {
+      entry.expiresAt = capability.expiresAt
+      return capability
+    }, error => {
+      if (cache.get(id) === entry) cache.delete(id)
+      throw error
+    })
+    cache.set(id, entry)
+    return { ...await entry.promise }
+  }
+
+  async signCapability (key, permissions, seconds, urlType) {
+    const url = await time('storage.sign',
+      () => this.files.generatePresignURL(key, { permissions, expiryInSeconds: seconds, urlType }))
     const parsed = new URL(url)
     if (parsed.protocol !== 'https:' || parsed.searchParams.get('sp') !== permissions || parsed.searchParams.get('sr') !== 'b' ||
         !parsed.pathname.endsWith('/' + key)) {
@@ -37,9 +75,13 @@ class UploadStore {
 
   async request (key, permissions, options = {}, seconds = 60, urlType = 'internal') {
     const capability = await this.capability(key, permissions, seconds, urlType)
-    return this.fetch(capability.url, {
+    const response = await time('storage.http', () => this.fetch(capability.url, {
       ...options, signal: options.signal ?? AbortSignal.timeout(8000), redirect: 'manual', credentials: 'omit'
-    })
+    }), { method: options.method ?? 'GET' })
+    if (response.status === 401 || response.status === 403) {
+      capabilityCaches.getStore()?.get(this.files)?.delete(capabilityKey(key, permissions, seconds, urlType))
+    }
+    return response
   }
 
   async read () {
@@ -135,4 +177,4 @@ class UploadStore {
   }
 }
 
-module.exports = { UploadStore, objectKey, UUID }
+module.exports = { UploadStore, objectKey, UUID, withStorageCapabilityCache }

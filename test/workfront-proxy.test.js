@@ -99,6 +99,35 @@ test('generic aliases, two unrelated resources, CRUD and business actions share 
   assert.equal(h.calls.length, requests.length)
 })
 
+test('version status uses v22 for esmVersionID even when the configured API version is v21', async () => {
+  const documentId = 'a'.repeat(32)
+  const versionId = 'b'.repeat(32)
+  const calls = []
+  const action = createAction(config, {
+    validateIMS: async () => {},
+    verifiedOwner: async () => 'verified-owner',
+    uploads: {},
+    versions: { read: async () => ({ value: null, etag: null }) },
+    fetch: async (url, options) => {
+      const target = new URL(url)
+      calls.push({ target, method: options.method })
+      if (target.pathname.includes('/attask/api/')) {
+        assert.equal(target.searchParams.get('fields'), 'ID,name,currentVersionID,projectID,currentVersion:esmVersionID')
+        if (target.pathname !== `/attask/api/v22.0/DOCU/${documentId}`) return json({ error: 'Invalid field selector' }, 422)
+        return json({ data: { ID: documentId, currentVersionID: versionId, name: 'Image',
+          projectID: 'c'.repeat(32), currentVersion: { esmVersionID: '1' } } })
+      }
+      assert.equal(target.pathname, `/unified-approvals-connector/api/v1/approvals/DOCV/${versionId}`)
+      return json({ isApprovalActive: true })
+    }
+  })
+  const result = await action(params({ operation: 'getVersionContext', tokenType: 'Bearer', documentId }))
+  assert.equal(result.statusCode, 200, JSON.stringify(result.body))
+  assert.equal(result.body.data.version, '2')
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(call => call.method === 'GET'))
+})
+
 test('ESM search pins v22 and a non-null esmID filter while preserving partial-name matching', async () => {
   const eligible = [{ ID: 'esm-1', name: 'Art ESM 1' }, { ID: 'esm-2', name: 'Art ESM 2' }]
   const h = harness([json({ data: eligible })])

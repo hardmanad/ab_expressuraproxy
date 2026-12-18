@@ -15,6 +15,7 @@ const { runSweep } = require('../actions/database/background')
 const { COLLECTIONS } = require('../actions/database/schema')
 const { createOffboardingService } = require('../actions/tenant-offboarding')
 const { connectionRevision } = require('../actions/tenant-registry')
+const { UploadStore } = require('../actions/workfront-proxy/storage')
 const hash = value => createHash('sha256').update(value).digest('hex')
 
 async function reserveNew (h, number = 2) {
@@ -23,6 +24,37 @@ async function reserveNew (h, number = 2) {
     customerId: String(number).padStart(32, '0'), host: `new${number}.my.workfront.adobe.com`
   })
 }
+
+test('public group checkpoints reuse internal signatures while preserving fresh storage requests and revisions', async t => {
+  const h = await integration()
+  await h.cutover()
+  const signatures = t.mock.method(h.files, 'generatePresignURL')
+  const requests = t.mock.method(UploadStore.prototype, 'request')
+  const action = createAction(h.config, { ...h.deps, fetch: async (url, options) => {
+    if (new URL(url).hostname === h.ctx.host) return new Response(JSON.stringify({
+      data: { ID: 'c'.repeat(32), name: 'Synthetic', esmID: 'synthetic-esm' }
+    }), { headers: { 'Content-Type': 'application/json' } })
+    return h.fetch(url, options)
+  } })
+  const groupId = randomUUID()
+  const first = await action(h.params({
+    operation: 'saveSubmissionGroup', tokenType: 'Bearer', groupId, expectedRevision: 0,
+    group: { id: groupId, revision: 0, projectId: 'c'.repeat(32), projectName: 'Synthetic',
+      sourceDocumentId: 'source', scope: 'currentPage', pageCount: 1, format: 'png', files: [] }
+  }))
+  assert.equal(first.statusCode, 200)
+  signatures.mock.resetCalls()
+  requests.mock.resetCalls()
+  const saved = await action(h.params({
+    operation: 'saveSubmissionGroup', tokenType: 'Bearer', groupId, expectedRevision: 1,
+    group: { ...first.body.data.result, projectName: 'Updated' }
+  }))
+  assert.equal(saved.statusCode, 200)
+  assert.equal(saved.body.data.result.revision, 2)
+  assert.equal(saved.body.data.result.projectName, 'Updated')
+  assert.equal(signatures.mock.callCount(), 3)
+  assert.ok(requests.mock.callCount() > signatures.mock.callCount(), 'Metadata requests must not be cached')
+})
 
 test('publisher disabling pauses Database workers and customer requests without deleting work, subscriptions or authority', async () => {
   const h = await integration()
@@ -377,7 +409,13 @@ test('actual public routes exceed lifetime intent/group ceilings after cutover a
     paths: [{ pathId: 'path-1', stages: [{ stageId: 'stage-1', parentIds: [],
       participants: [{ participantId: 'user-1', participantType: 'USER', participantRole: 'approver' }] }] }] }
   let writes = 0
-  const approval = approvalAction(h.config, { ...h.deps, fetch: async (url, options) => {
+  let identityChecks = 0
+  const approval = approvalAction(h.config, { ...h.deps,
+    verifyTenantPrincipal: async (...args) => {
+      identityChecks++
+      return h.deps.verifyTenantPrincipal(...args)
+    },
+    fetch: async (url, options) => {
     if (options.method === 'POST') { writes++; return new Response(JSON.stringify({ approvalGuid: 'approval-1' }), { status: 201, headers: { 'Content-Type': 'application/json' } }) }
     return new Response(JSON.stringify(writes ? { approvalGuid: 'approval-1', status: 'pending review', templateId: 'template-1' }
       : { isApprovalActive: true, isEsmAsset: true, frameSyncStatus: false, userInfo: { isEditable: true, hasLicenseAccess: true } }),
@@ -386,6 +424,9 @@ test('actual public routes exceed lifetime intent/group ceilings after cutover a
   const result = await approval(h.params(input))
   assert.equal(result.statusCode, 201, JSON.stringify(result.body))
   assert.equal(writes, 1)
+  assert.equal(identityChecks, 1)
+  assert.equal((await approval(h.params({ operation: 'getApproval', documentVersionId: input.documentVersionId }))).statusCode, 200)
+  assert.equal(identityChecks, 2)
   assert.equal((await h.repository.findIntent(h.ctx.owner, { submissionId: attached.input.submissionId })).value.approval.phase, 'confirmed')
   const event = { type: 'DOCV', id: attached.attached.currentVersionID, seconds: Math.floor(Date.now() / 1000), nano: (Date.now() % 1000) * 1000000 }
   await withSelectedRepository(h.config, h.ctx, h.deps, async repository => {
@@ -399,6 +440,37 @@ test('actual public routes exceed lifetime intent/group ceilings after cutover a
   assert.equal(evidence.body.data.evidence.length, 1)
   assert.equal(evidence.body.data.automaticCleanup, false)
   assert.equal((await h.ledger.read()).data.intents.length, 0)
+})
+
+test('a durable Database approval claim prevents another provider POST without any browser group checkpoint', async () => {
+  const h = await integration()
+  await h.cutover()
+  const attached = await h.attach(await h.complete(await h.queue(await h.prepare(await h.service(h.ctx)))))
+  const input = {
+    operation: 'createApproval', documentVersionId: attached.attached.currentVersionID,
+    submissionId: attached.input.submissionId, templateId: 'template-1',
+    paths: [{ pathId: 'path-1', stages: [{ stageId: 'stage-1', parentIds: [],
+      participants: [{ participantId: 'user-1', participantType: 'USER', participantRole: 'approver' }] }] }]
+  }
+  let posts = 0
+  const action = approvalAction(h.config, { ...h.deps, fetch: async (url, options) => {
+    assert.ok(new URL(url).pathname.startsWith('/unified-approvals-connector/api/v1/'))
+    if (options.method === 'POST') {
+      posts++
+      throw new TypeError('Provider response lost')
+    }
+    return new Response(JSON.stringify({
+      isApprovalActive: true, isEsmAsset: true, frameSyncStatus: true, userInfo: { isEditable: true, hasLicenseAccess: true }
+    }), { headers: { 'Content-Type': 'application/json' } })
+  } })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await action(h.params(input))
+    assert.equal(result.body.error.code, 'APPROVAL_OUTCOME_UNKNOWN')
+    assert.equal(result.body.error.reconciliationRequired, true)
+    assert.equal(posts, 1)
+    const intent = await h.repository.findIntent(h.ctx.owner, { submissionId: input.submissionId })
+    assert.equal(intent.value.approval.phase, 'unknown')
+  }
 })
 
 test('authenticated Database webhook survives a 366-day outage and unattended sweep commits matching proof before completion', async t => {

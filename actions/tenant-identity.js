@@ -2,6 +2,7 @@ const { ProxyError } = require('./approval-proxy/validation')
 const { readBody } = require('./approval-proxy/transport')
 const { verifiedSubject } = require('./workfront-proxy/identity')
 const { ORGANIZATION } = require('./tenant-registry')
+const { time } = require('./timing')
 
 const IMS = 'https://ims-na1.adobelogin.com'
 const OAUTH_ERRORS = new Set(['invalid_token', 'invalid_scope', 'insufficient_scope', 'invalid_client', 'access_denied'])
@@ -94,16 +95,16 @@ function createIndividualPrincipalVerifier (config, fetch = globalThis.fetch) {
       throw new ProxyError(401, 'IMS_TOKEN_INVALID', 'Adobe sign-in returned an unsupported token type.')
     }
     // Decoded fields only route validation. IMS must authenticate the same token and configured client.
-    const validation = await imsJson('/ims/validate_token/v1', authorization, {
+    const validation = await time('identity.ims-token', () => imsJson('/ims/validate_token/v1', authorization, {
       fetch, body: new URLSearchParams({ type: hints.type, client_id: hints.client_id }).toString()
-    })
+    }))
     if (validation?.valid !== true) {
       throw new ProxyError(401, 'IMS_TOKEN_INVALID', 'Adobe could not validate the sign-in token for this OAuth client.')
     }
     if (typeof hints.scope !== 'string' || !hints.scope.split(/[,\s]+/).includes('openid')) {
       throw new ProxyError(401, 'IMS_OPENID_REQUIRED', 'Individual Adobe sign-in requires the approved openid scope.')
     }
-    const subject = await verifiedSubject(headers, fetch, hints.client_id)
+    const subject = await time('identity.ims-userinfo', () => verifiedSubject(headers, fetch, hints.client_id))
     return Object.freeze({ subject })
   }
 }

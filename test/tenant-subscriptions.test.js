@@ -824,11 +824,35 @@ test('experimental admission uses both saved registrations, not observed deliver
     assert.deepEqual(response.body.data.upload, {
       maxBytes: config.upload.maxBytes, contentTypes: config.upload.contentTypes
     })
+    request.__ow_body = encoded({ operation: 'getTenantSubmissionContext', includeUploadConcurrency: true })
+    const concurrencyOnly = (await h.action(request)).body.data.upload
+    assert.deepEqual(concurrencyOnly.concurrency, { perUser: 3, perTenant: 6 })
+    assert.equal(concurrencyOnly.workerAttachment, undefined)
+    assert.equal(concurrencyOnly.inlineMaxRequestBytes, undefined)
+    request.__ow_body = encoded({ operation: 'getTenantSubmissionContext', includeUploadConcurrency: true, includeWorkerAttachment: true })
+    assert.equal((await h.action(request)).body.data.upload.workerAttachment, true)
+    request.__ow_body = encoded({ operation: 'getTenantSubmissionContext', includeInlineUpload: true })
+    assert.equal((await h.action(request)).body.data.upload.inlineMaxRequestBytes, 65536)
+    for (const input of [
+      { operation: 'getTenantSubmissionContext', includeUploadConcurrency: 'true' },
+      { operation: 'getTenantContext', includeUploadConcurrency: true },
+      { operation: 'getTenantSubmissionContext', includeWorkerAttachment: 'true' },
+      { operation: 'getTenantContext', includeWorkerAttachment: true },
+      { operation: 'getTenantSubmissionContext', includeInlineUpload: 'true' },
+      { operation: 'getTenantContext', includeInlineUpload: true },
+      { operation: 'getTenantSubmissionContext', maxConcurrentPerUser: 50 }
+    ]) {
+      request.__ow_body = encoded(input)
+      assert.equal((await h.action(request)).statusCode, 400)
+    }
     assert.ok(!JSON.stringify(response).includes('tokenDigest'))
     assert.ok(!JSON.stringify(response).includes('ciphertext'))
     const changed = await tenantReadiness({ ...config, upload: { ...config.upload, maxBytes: config.upload.maxBytes - 1 } },
       connection, { subscriptionStore: store })
     assert.notEqual(changed.revision, first.revision)
+    const tuned = await tenantReadiness({ ...config, upload: { ...config.upload, maxConcurrentPerUser: 2 } },
+      connection, { subscriptionStore: store })
+    assert.notEqual(tuned.revision, first.revision)
   })
 
   test('experimental admission rejects absent, partial, future and mismatched registrations and disabled policy', async () => {

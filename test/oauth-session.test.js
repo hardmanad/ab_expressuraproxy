@@ -125,6 +125,93 @@ test('tenant exchange binds an ordinary user to the registered customer and reva
       { disconnected: true })
 })
 
+test('unregistered sign-in distinguishes administrators from ordinary users without registering or saving a grant', async () => {
+  for (const isAdmin of [false, true]) {
+    const h = tenantHarness({ dependencies: {
+      findActiveConnection: async () => null,
+      identityServices: () => ({
+        verifyIndividual: async () => ({ subject: 'user-a' }),
+        readCurrentCustomer: async () => [{ ID: 'c'.repeat(32), imsOrgID: ORG }],
+        readWorkfrontSession: async () => ({ customerID: 'c'.repeat(32), userID: 'd'.repeat(32), isAdmin })
+      })
+    } })
+    const result = await h.action(params({ ...exchange, operation: 'exchangeTenant', host: config.host }))
+    assert.equal(result.body.error.code, isAdmin ? 'TENANT_NOT_CONFIGURED' : 'TENANT_SETUP_ADMIN_REQUIRED')
+    assert.equal(h.store.records.size, 0)
+    assert.equal(h.calls.length, 1)
+    assert.ok(!JSON.stringify(result).includes(token.access_token))
+    assert.ok(!JSON.stringify(result).includes(token.refresh_token))
+  }
+})
+
+test('explicit organization setup verifies the current administrator, enrolls, provisions and saves one remembered session only after success', async () => {
+  for (const outcome of ['success', 'ordinary-user', 'partial']) {
+    let h
+    let active = false
+    let provisionAttempts = 0
+    const writes = []
+    h = tenantHarness({
+      config: { tenantSetup: { ...config, serviceMode: 'multiTenant', tenantIdentity: { clientIds: [config.clientId] } } },
+      dependencies: {
+        identityServices: () => ({
+          session: { sessionID: 'synthetic-workfront-session' },
+          verifyIndividual: async () => ({ subject: 'user-a' }),
+          readCurrentCustomer: async () => [{ ID: 'c'.repeat(32), imsOrgID: ORG }],
+          readWorkfrontSession: async () => ({
+            customerID: 'c'.repeat(32), userID: 'd'.repeat(32), isAdmin: outcome !== 'ordinary-user'
+          })
+        }),
+        tenantRegistry: {
+          beginConnection: async binding => {
+            writes.push(['reserve', binding])
+            return { ...h.connection, state: active ? 'active' : 'pending' }
+          },
+          activateConnection: async () => { writes.push(['activate']); active = true; return h.connection }
+        },
+        initializeDatabaseEnrollment: async () => { writes.push(['enroll']) },
+        subscriptionStore: {},
+        provisionSubscriptions: async (configuration, connection, sessionId, options) => {
+          provisionAttempts++
+          writes.push(['provision'])
+          assert.equal(configuration.ownerNamespace, config.ownerNamespace)
+          assert.equal(connection.connectionId, h.connection.connectionId)
+          assert.equal(sessionId, 'synthetic-workfront-session')
+          assert.equal(options.key, defaults.OAUTH_TOKEN_ENCRYPTION_KEY)
+          if (outcome === 'partial' && provisionAttempts === 1) {
+            throw new (require('../actions/approval-proxy/validation').ProxyError)(
+              409, 'SUBSCRIPTION_OUTCOME_UNKNOWN', 'Reconcile the existing subscription attempt.',
+              { reconciliationRequired: true })
+          }
+        }
+      }
+    })
+    const input = { ...exchange, operation: 'setupTenant', host: config.host }
+    let result = await h.action(params(input))
+    assert.equal(h.calls.length, 1)
+    if (outcome === 'ordinary-user') {
+      assert.equal(result.body.error.code, 'WORKFRONT_ADMIN_REQUIRED')
+      assert.equal(writes.length, 0)
+      assert.equal(h.store.records.size, 0)
+      continue
+    }
+    assert.deepEqual(writes.map(item => item[0]), ['reserve', 'enroll', 'activate', 'provision'])
+    assert.deepEqual(writes[0][1], { organizationId: ORG, customerId: h.connection.customerId, host: config.host })
+    if (outcome === 'partial') {
+      assert.equal(result.body.error.code, 'SUBSCRIPTION_OUTCOME_UNKNOWN')
+      assert.equal(result.body.error.reconciliationRequired, true)
+      assert.equal(h.store.records.size, 0)
+      assert.equal(provisionAttempts, 1)
+      result = await h.action(params({ ...input, code: 'fresh-sign-in-after-partial-setup' }))
+      assert.equal(provisionAttempts, 2)
+      assert.equal(writes.filter(item => item[0] === 'enroll').length, 1)
+    }
+    assert.equal(result.statusCode, 200, JSON.stringify(result.body))
+    assert.equal(result.body.data.connection.connectionId, h.connection.connectionId)
+    assert.equal(h.store.records.size, 1)
+    assert.ok(!JSON.stringify([...h.store.records.values()]).includes(token.refresh_token))
+  }
+})
+
 test('a suspended tenant cannot return a cached grant or persist a completed refresh as an active session', async () => {
   const cached = tenantHarness()
   const original = await cached.start()

@@ -38,6 +38,8 @@ function prepareConfiguration (environment) {
       workerMs: Number(environment.WORKFRONT_UPLOAD_WORKER_MS ?? 480000),
       userBytes: Number(environment.WORKFRONT_UPLOAD_USER_QUOTA_BYTES ?? 209715200),
       orgBytes: Number(environment.WORKFRONT_UPLOAD_ORG_QUOTA_BYTES ?? 5368709120),
+      maxConcurrentPerUser: Number(environment.WORKFRONT_UPLOAD_CONCURRENCY_PER_USER ?? 3),
+      maxConcurrentPerTenant: Number(environment.WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT ?? 6),
       contentTypes: (environment.WORKFRONT_UPLOAD_CONTENT_TYPES ?? 'image/png,image/jpeg,image/webp,video/mp4,application/pdf')
         .split(',').map(value => value.trim())
     }
@@ -80,6 +82,7 @@ function prepareConfiguration (environment) {
     config.deletions = workfrontConfig.deletions
     config.upload = workfrontConfig.upload
     config.version = workfrontConfig.version
+    sessionConfig.tenantSetup = workfrontConfig
   }
   return {
     'approval-proxy': config,

@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto')
 const { ProxyError, serviceMode } = require('./approval-proxy/validation')
 const { TenantSubscriptionStore, receiverUrl, healthSnapshot, TYPES } = require('./tenant-subscriptions')
+const { time } = require('./timing')
 
 const POLICY = 'experimental-registration-v1'
 const enabled = config => serviceMode(config) === 'multiTenant' && config.tenantSubmissions === POLICY
@@ -8,6 +9,10 @@ const blocked = () => new ProxyError(409, 'TENANT_SUBMISSION_NOT_READY',
   'Experimental submissions require both confirmed managed deletion registrations for this connection. Ask a Workfront administrator to complete subscription setup.')
 
 async function tenantReadiness (config, context, dependencies = {}) {
+  return time('tenant.readiness', () => checkReadiness(config, context, dependencies))
+}
+
+async function checkReadiness (config, context, dependencies) {
   if (!enabled(config)) throw blocked()
   const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ??
     await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })

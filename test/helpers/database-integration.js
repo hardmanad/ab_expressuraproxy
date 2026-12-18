@@ -43,7 +43,7 @@ async function integration () {
     databaseSession: work => work(h.client), authorize: async () => ({ revision: 'synthetic', expiresAt: Date.now() + 60000 }),
     verifyTenantPrincipal: async () => ({ subject: 'synthetic-user', organizationIds: [ctx.organizationId] }),
     findActiveConnection: id => registry.findActiveConnection(id),
-    logger: { info () {}, error () {} } }
+    logger: { info () {}, debug () {}, error () {} } }
   async function cutover () {
     const id = randomUUID()
     await ledger.fenceMigration(id, Date.now() - 720001)

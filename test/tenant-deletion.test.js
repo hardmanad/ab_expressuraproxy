@@ -1,13 +1,15 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { randomUUID, createHash } = require('node:crypto')
+const { Long } = require('bson')
 const { deletionHarness, TOKEN, json } = require('./helpers/tenant-deletion')
 const { TenantUploadStore } = require('../actions/workfront-proxy/tenant-storage')
 const { SessionStore, TenantSessionStore } = require('../actions/oauth-session/storage')
 const { TenantMetadataRepository } = require('../actions/database/repository')
 const { COLLECTIONS } = require('../actions/database/schema')
+const { eraseDatabasePage, KINDS } = require('../actions/database/erasure')
 const { cleanupReceipts } = require('../actions/tenant-deletion-cleanup')
-const { RETENTION_DAYS } = require('../actions/tenant-deletion-storage')
+const { RETENTION_DAYS, EXECUTION_DRAIN_MS } = require('../actions/tenant-deletion-storage')
 
 const session = connection => ({
   version: 2, state: 'active', expiresAt: Date.now() + 3600000, binding: 'b'.repeat(64), owner: 'c'.repeat(64),
@@ -91,6 +93,79 @@ test('enabled connections, stale revisions, mismatched immutable selection and m
   await assert.rejects(h.service.start(h.binding, { ...input, idempotencyKey: randomUUID() }), { code: 'OFFBOARDING_SELECTION_CHANGED' })
   await h.advance(first)
   await assert.rejects(h.advance(first), { code: 'OFFBOARDING_SELECTION_CHANGED' })
+})
+
+test('one continuation drains multiple session pages and subscription preparation before reporting the actual safety wait', async () => {
+  const h = await deletionHarness()
+  const sessions = new SessionStore(h.files, h.storageFetch, `oauth-session/v2/${h.registry.environment}/`)
+  for (let index = 0; index < 43; index++) {
+    await sessions.put(createHash('sha256').update(String(index)).digest('hex'), session(h.ctx))
+  }
+  await h.disable()
+  const started = await h.start()
+  const paused = await h.advance(started, { wait: false })
+  const current = await h.registry.organization(h.ctx.organizationId)
+  assert.equal(current.data.offboarding.sessionDrain.scanned, 43)
+  assert.equal(current.data.offboarding.sessionDrain.state, 'scanned')
+  assert.equal(current.data.offboarding.subscriptionDrain.state, 'not_configured')
+  assert.equal(paused.deletion.job.jobId, started.deletion.job.jobId)
+  assert.deepEqual(paused.deletion.job.blockers, ['EXECUTIONS_DRAINING'])
+  assert.equal(paused.deletion.job.retryAllowed, false)
+  assert.ok(paused.deletion.job.message.includes(new Date(h.time + EXECUTION_DRAIN_MS).toISOString()))
+  assert.ok(paused.deletion.job.message.includes('Repeated sign-ins do not shorten this wait'))
+  assert.equal(h.remoteCalls.length, 0)
+  assert.equal((await h.journal.read(h.ctx.organizationId)).data.lease, null)
+  h.time += EXECUTION_DRAIN_MS - 1
+  assert.equal((await h.context()).deletion.job.retryAllowed, false)
+  h.time++
+  assert.equal((await h.context()).deletion.job.retryAllowed, true)
+  assert.ok((await h.context()).deletion.job.message.includes('safety wait has ended'))
+  assert.equal(phase(await h.advance(await h.context(), { wait: false })), 'removing_remote_subscriptions')
+})
+
+test('continuations cap each batch at 20 steps and report session progress before resuming the same job', async () => {
+  const h = await deletionHarness()
+  const sessions = new SessionStore(h.files, h.storageFetch, `oauth-session/v2/${h.registry.environment}/`)
+  for (let index = 0; index < 401; index++) {
+    await sessions.put(createHash('sha256').update(String(index)).digest('hex'), session(h.ctx))
+  }
+  await h.disable()
+  const started = await h.start()
+  const partial = await h.advance(started, { wait: false })
+  const current = await h.registry.organization(h.ctx.organizationId)
+  assert.equal(current.data.offboarding.sessionDrain.scanned, 400)
+  assert.equal(current.data.offboarding.sessionDrain.state, 'scanning')
+  assert.equal(partial.deletion.job.jobId, started.deletion.job.jobId)
+  assert.ok(partial.deletion.job.message.includes('Session records checked: 400'))
+  assert.deepEqual(partial.deletion.job.blockers, [])
+  assert.equal(partial.deletion.job.retryAllowed, true)
+  const paused = await h.advance(partial, { wait: false })
+  assert.deepEqual(paused.deletion.job.blockers, ['EXECUTIONS_DRAINING'])
+  assert.equal((await h.registry.organization(h.ctx.organizationId)).data.offboarding.sessionDrain.scanned, 401)
+})
+
+test('continuations checkpoint and release the lease when the batch time budget is exhausted', async t => {
+  const h = await deletionHarness()
+  const sessions = new SessionStore(h.files, h.storageFetch, `oauth-session/v2/${h.registry.environment}/`)
+  for (let index = 0; index < 21; index++) {
+    await sessions.put(createHash('sha256').update(String(index)).digest('hex'), session(h.ctx))
+  }
+  await h.disable()
+  const started = await h.start()
+  let elapsed = 0
+  const clock = t.mock.method(performance, 'now', () => elapsed)
+  const list = h.files.list
+  h.files.list = async prefix => {
+    const result = await list(prefix)
+    if (prefix.startsWith(sessions.prefix)) elapsed = 5000
+    return result
+  }
+  const partial = await h.advance(started, { wait: false })
+  clock.mock.restore()
+  assert.equal((await h.registry.organization(h.ctx.organizationId)).data.offboarding.sessionDrain.scanned, 20)
+  assert.equal((await h.journal.read(h.ctx.organizationId)).data.lease, null)
+  assert.equal(partial.deletion.job.retryAllowed, true)
+  assert.deepEqual((await h.advance(partial, { wait: false })).deletion.job.blockers, ['EXECUTIONS_DRAINING'])
 })
 
 test('Files removal spans all session owners, orphan binaries, history and inbox while preserving another connection and customer content', async () => {
@@ -197,7 +272,6 @@ test('lost DELETE acknowledgement journals intent, requires read-before-retry an
   await h.disable()
   await h.start()
   let data = await until(h, 'removing_remote_subscriptions')
-  data = await h.advance(data)
   let interrupted = false
   h.remoteHook = async (url, options) => {
     if (!interrupted && options.method === 'DELETE') {
@@ -220,7 +294,6 @@ test('unacknowledged remote deletion that still exists waits then verifies owner
   await h.disable()
   await h.start()
   await until(h, 'removing_remote_subscriptions')
-  await h.advance()
   let failed = false
   h.remoteHook = async (url, options) => {
     if (!failed && options.method === 'DELETE') { failed = true; throw new TypeError('synthetic timeout') }
@@ -260,6 +333,13 @@ test('post-drain erasure fencing prevents stale Files/Database/session checkpoin
   data = await h.advance(data, { wait: false })
   assert.deepEqual(data.deletion.job.blockers, ['EXECUTIONS_DRAINING'])
   assert.equal(phase(data), 'fencing')
+  const fencedAt = (await h.registry.organization(h.ctx.organizationId)).data.offboarding.erasureFencedAt
+  assert.equal(data.deletion.job.retryAllowed, false)
+  assert.ok(data.deletion.job.message.includes(new Date(fencedAt + EXECUTION_DRAIN_MS).toISOString()))
+  h.time = fencedAt + EXECUTION_DRAIN_MS - 1
+  assert.equal((await h.context()).deletion.job.retryAllowed, false)
+  h.time++
+  assert.equal((await h.context()).deletion.job.retryAllowed, true)
   const ledger = new TenantUploadStore(h.config, h.ctx, h.files, h.storageFetch)
   await assert.rejects(ledger.edit(() => {}), { code: 'TENANT_CONNECTION_SUSPENDED' })
   await assert.rejects(h.registry.assertCheckpointConnection(h.ctx), { code: 'TENANT_CONNECTION_SUSPENDED' })
@@ -300,6 +380,165 @@ test('Database erasure is all-owner and exact scope across every collection, wit
     assert.equal(rows[0].connectionId, other.connectionId)
   }
   assert.ok(!h.metadata.has(h.ledger.prefix + 'control.json'))
+})
+
+test('Database erasure uses one exact conditional bulk request per 100-record page and never deletes another connection', async () => {
+  const h = await deletionHarness()
+  await h.cutover()
+  await h.repository.insert('journals', 'backlog-0', {})
+  const records = h.collections.get(COLLECTIONS.journals).records
+  for (let index = 1; index < 205; index++) {
+    const record = h.repository.record('journals', `backlog-${index}`, undefined, {}, 1)
+    records.set(record._id, record)
+  }
+  const other = new TenantMetadataRepository(h.client, h.config,
+    { ...h.ctx, connectionId: 'other-connection-identity' }, h.registry)
+  const retained = other.record('journals', 'retained', undefined, {}, 1)
+  records.set(retained._id, retained)
+  await h.disable()
+  const started = await h.start()
+  await until(h, 'removing_database')
+  const collection = h.client.collection.bind(h.client)
+  h.client.collection = async name => ({
+    ...await collection(name), deleteOne: async () => assert.fail('Erasure must use bulk deletion')
+  })
+  const index = KINDS.indexOf('journals')
+  for (const expected of [106, 6, 1]) {
+    assert.equal(await eraseDatabasePage(h.config, h.ctx, h.dependencies, started.deletion.job.jobId, index), index)
+    assert.equal(records.size, expected)
+    assert.deepEqual(records.get(retained._id), retained)
+  }
+  assert.equal(await eraseDatabasePage(h.config, h.ctx, h.dependencies, started.deletion.job.jobId, index), index + 1)
+  const deletes = h.calls.filter(call => call.method === 'deleteMany' && call.name === COLLECTIONS.journals)
+  assert.deepEqual(deletes.map(call => call.filter.$or.length), [100, 100, 5])
+  assert.ok(deletes.every(call => call.filter.connectionId === h.ctx.connectionId &&
+    call.filter.$or.every(row => row._id && row.key && row.owner === '' && row.revision === 1 && row.digest)))
+})
+
+test('bulk erasure retains a concurrently changed record, its ownership claim and resumable job', async () => {
+  const h = await deletionHarness()
+  await h.cutover()
+  await h.repository.insert('journals', 'backlog-0', {})
+  const records = h.collections.get(COLLECTIONS.journals).records
+  for (let index = 1; index < 100; index++) {
+    const record = h.repository.record('journals', `backlog-${index}`, undefined, {}, 1)
+    records.set(record._id, record)
+  }
+  await h.disable()
+  await h.start()
+  await until(h, 'removing_database')
+  let changed = false
+  h.hooks.beforeDelete = (name, filter) => {
+    if (name !== COLLECTIONS.journals || changed) return
+    changed = true
+    const record = records.get(filter.$or[0]._id)
+    records.set(record._id, h.repository.record('journals', record.key, undefined, { changed: true }, record.revision + 1))
+  }
+  await assert.rejects(h.advance(), {
+    code: 'DATABASE_ERASURE_UNCONFIRMED', erasureReason: 'RECORD_STILL_PRESENT', erasureDeletedCount: 99,
+    erasureIdentityMatched: true, erasureRevisionMatched: false, erasureDigestMatched: false
+  })
+  assert.equal(records.size, 1)
+  assert.ok(await h.registry.customer(h.ctx.customerId))
+  assert.equal((await h.context()).deletion.job.retryAllowed, false)
+  assert.equal((await h.finish()).removed, true)
+})
+
+test('bulk erasure validates the whole selected page before deleting any of its records', async () => {
+  const h = await deletionHarness()
+  await h.cutover()
+  await h.repository.insert('journals', 'valid', {})
+  const corrupted = h.repository.record('journals', 'corrupted', undefined, {}, 1)
+  corrupted.digest = '0'.repeat(64)
+  h.collections.get(COLLECTIONS.journals).records.set(corrupted._id, corrupted)
+  await h.disable()
+  await h.start()
+  await until(h, 'removing_database')
+  await assert.rejects(h.advance(), { code: 'DATABASE_RECORD_INVALID' })
+  assert.equal(h.collections.get(COLLECTIONS.journals).records.size, 2)
+  assert.equal(h.calls.filter(call => call.method === 'deleteMany' && call.name === COLLECTIONS.journals).length, 0)
+  assert.ok(await h.registry.customer(h.ctx.customerId))
+})
+
+test('Database erasure accepts BSON Long delete counts while retaining acknowledgement and absence checks', async () => {
+  for (const count of [0, 1]) {
+    const h = await deletionHarness()
+    await h.cutover()
+    await h.repository.insert('intents', randomUUID(), { submissionId: randomUUID(), phase: 'prepared' }, { owner: 'f'.repeat(64) })
+    await h.disable()
+    await h.start()
+    await until(h, 'removing_database')
+    const collection = h.client.collection.bind(h.client)
+    h.client.collection = async name => {
+      const selected = await collection(name)
+      return { ...selected, deleteMany: async filter => {
+        const result = await selected.deleteMany(filter)
+        return { ...result, deletedCount: Long.fromNumber(count) }
+      } }
+    }
+    assert.equal((await h.finish()).removed, true)
+    assert.equal(await h.registry.customer(h.ctx.customerId), null)
+  }
+})
+
+test('Database erasure verifies absence after transient stale journal reads without replaying the acknowledged delete', async () => {
+  const h = await deletionHarness()
+  await h.cutover()
+  const key = 'stale-journal-verification'
+  await h.repository.insert('journals', key, {})
+  const identity = h.repository.identity('journals', key)
+  await h.disable()
+  await h.start()
+  await until(h, 'removing_database')
+  let retained
+  let deletes = 0
+  let verificationReads = 0
+  h.hooks.beforeDelete = (name, filter) => {
+    if (name === COLLECTIONS.journals && filter.$or.some(row => row._id === identity._id)) {
+      retained = structuredClone(h.collections.get(name).records.get(identity._id))
+      deletes++
+    }
+  }
+  const collection = h.client.collection.bind(h.client)
+  h.client.collection = async name => {
+    const selected = await collection(name)
+    if (name !== COLLECTIONS.journals) return selected
+    return { ...selected, find: filter => {
+      const cursor = selected.find(filter)
+      return { ...cursor, toArray: async () => {
+        if (retained && filter._id?.$in?.includes(identity._id)) {
+          verificationReads++
+          if (verificationReads <= 2) return [structuredClone(retained)]
+        }
+        return cursor.toArray()
+      } }
+    } }
+  }
+  assert.equal((await h.finish()).removed, true)
+  assert.equal(deletes, 1)
+  assert.equal(verificationReads, 3)
+})
+
+test('Database erasure retains claims and reports the exact blocker for invalid results or records still present', async () => {
+  for (const [response, erasureReason] of [
+    [{ acknowledged: false, deletedCount: 1 }, 'DELETE_NOT_ACKNOWLEDGED'],
+    [{ acknowledged: true, deletedCount: 2 }, 'DELETE_COUNT_INVALID'],
+    [{ acknowledged: true, deletedCount: Long.fromString('9007199254740993') }, 'DELETE_RESULT_INVALID'],
+    [{ acknowledged: true, deletedCount: Long.ZERO }, 'RECORD_STILL_PRESENT']
+  ]) {
+    const h = await deletionHarness()
+    await h.cutover()
+    const id = randomUUID()
+    await h.repository.insert('intents', id, { submissionId: randomUUID(), phase: 'prepared' }, { owner: 'f'.repeat(64) })
+    await h.disable()
+    await h.start()
+    await until(h, 'removing_database')
+    const collection = h.client.collection.bind(h.client)
+    h.client.collection = async name => ({ ...await collection(name), deleteMany: async () => response })
+    await assert.rejects(h.advance(), { code: 'DATABASE_ERASURE_UNCONFIRMED', erasureReason, erasureCollection: 'intents' })
+    assert.ok(await h.registry.customer(h.ctx.customerId))
+    assert.ok(await h.repository.read('intents', id, { owner: 'f'.repeat(64) }))
+  }
 })
 
 test('uncertain Files and Database erasure acknowledgements resume the same identity without releasing claims early', async () => {
@@ -501,7 +740,6 @@ test('empty provider DELETE acknowledgements require verified absence; accepted-
   await h.disable()
   await h.start()
   await until(h, 'removing_remote_subscriptions')
-  await h.advance()
   const pending = await h.advance()
   assert.deepEqual(pending.deletion.job.blockers, ['SUBSCRIPTION_OUTCOME_UNKNOWN'])
   assert.equal(phase(pending), 'removing_remote_subscriptions')

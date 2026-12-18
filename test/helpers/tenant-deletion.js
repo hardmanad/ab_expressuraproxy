@@ -67,7 +67,8 @@ async function deletionHarness () {
     return id ? h.remote.has(id) ? json(h.remote.get(id)) : json({}, 404) : json([...h.remote.values()])
   }
   h.dependencies = { ...h.deps, registry: h.registry, tenantRegistry: h.registry, files: h.files, registryFiles: h.files,
-    registryFetch: h.storageFetch, storageFetch: h.storageFetch, fetch: h.provider, now: () => h.time }
+    registryFetch: h.storageFetch, storageFetch: h.storageFetch, fetch: h.provider, now: () => h.time,
+    deletionKey: 'a'.repeat(64) }
   h.service = createTenantDeletionService(h.config, h.registry, h.dependencies)
   h.binding = { subject: 'private-cleanup-subject', organizationId: h.ctx.organizationId, customerId: h.ctx.customerId, host: h.ctx.host }
   h.context = () => h.service.context(h.binding, true)

@@ -2,7 +2,7 @@ const { ProxyError, MAX_REQUEST_BYTES, serviceMode } = require('../approval-prox
 
 const MAX_URI_BYTES = 8892
 const ESM_API_VERSION = '22.0'
-const UPLOAD_OPERATIONS = ['prepareUpload', 'refreshUpload', 'finishUpload', 'getUploadStatus', 'deleteUpload']
+const UPLOAD_OPERATIONS = ['prepareUpload', 'refreshUpload', 'finishUpload', 'getUploadStatus', 'deleteUpload', 'uploadInline']
 const BLOCKED_PARAMETERS = new Set([
   'apikey', 'sessionid', 'username', 'password', 'cookie', 'authorization',
   'access_token', 'refresh_token', 'method', 'umethod'
@@ -14,6 +14,13 @@ function invalid (message) {
 
 function object (value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validWorkerAttachment (value) {
+  const id = item => typeof item === 'string' && /^[a-fA-F0-9]{32}$/.test(item)
+  return object(value) && Object.keys(value).every(key => ['projectId', 'documentId', 'expectedVersionId'].includes(key)) &&
+    id(value.projectId) && ((value.documentId === undefined && value.expectedVersionId === undefined) ||
+      (id(value.documentId) && id(value.expectedVersionId)))
 }
 
 function validateIdentityConfig (config) {
@@ -169,7 +176,7 @@ function validateInput (input, config, internal = false) {
     }
     return input
   }
-  if (['listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenant', 'provisionTenantSubscriptions'].includes(input.operation)) {
+  if (['listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenantOrganization', 'connectTenant', 'provisionTenantSubscriptions'].includes(input.operation)) {
     if (serviceMode(config) !== 'multiTenant') {
       throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'This deployment still uses singleTenant. The publisher must deploy the experimental multiTenant profile before organization setup checks.')
     }
@@ -186,8 +193,21 @@ function validateInput (input, config, internal = false) {
     if (Object.keys(input).some(key => key !== 'operation')) invalid('Sign-in diagnostics accept only the operation field, not destinations or credentials.')
     return input
   }
+  if (['inspectDocumentAssociation', 'reconnectDocumentAssociation'].includes(input.operation)) {
+    if (serviceMode(config) !== 'multiTenant') invalid('Reconnection is available only for registered tenant connections.')
+    return require('./reconnection').validate(input)
+  }
   if (['getTenantContext', 'getTenantSubmissionContext', 'getTenantSubscriptionHealth', 'getTenantSubscriptionStatus'].includes(input.operation) && serviceMode(config) === 'multiTenant') {
-    if (Object.keys(input).some(key => key !== 'operation')) invalid('Tenant discovery accepts only the operation field.')
+    const concurrency = ['getTenantContext', 'getTenantSubmissionContext'].includes(input.operation) && input.includeUploadConcurrency !== undefined
+    const attachment = input.operation === 'getTenantSubmissionContext' && input.includeWorkerAttachment !== undefined
+    const inline = input.operation === 'getTenantSubmissionContext' && input.includeInlineUpload !== undefined
+    if (Object.keys(input).some(key => key !== 'operation' && !(concurrency && key === 'includeUploadConcurrency') &&
+        !(attachment && key === 'includeWorkerAttachment') && !(inline && key === 'includeInlineUpload')) ||
+        (concurrency && typeof input.includeUploadConcurrency !== 'boolean') ||
+        (attachment && typeof input.includeWorkerAttachment !== 'boolean') ||
+        (inline && typeof input.includeInlineUpload !== 'boolean')) {
+      invalid('Tenant submission discovery accepts only the operation and optional boolean capability requests.')
+    }
     return input
   }
   if (input.operation === 'getTenantDeletionEvidence' && serviceMode(config) === 'multiTenant') {
@@ -230,24 +250,47 @@ function validateInput (input, config, internal = false) {
       : require('./versioning').validate(input)
   }
   if (input.operation === 'getDeletionStatus') return require('../workfront-deletions/validation').validateLookup(input)
+  if (input.operation === 'uploadInline' && serviceMode(config) !== 'multiTenant') {
+    throw new ProxyError(400, 'UNSUPPORTED_OPERATION', 'Inline uploads require the tenant-scoped submission service.')
+  }
   if (UPLOAD_OPERATIONS.includes(input.operation)) {
     const allowed = {
-      prepareUpload: ['operation', 'fileName', 'contentType', 'sizeBytes', 'submissionId'],
+      prepareUpload: ['operation', 'fileName', 'contentType', 'sizeBytes', 'submissionId',
+        ...(serviceMode(config) === 'multiTenant' ? ['attachment'] : [])],
       refreshUpload: ['operation', 'uploadId'],
       finishUpload: ['operation', 'tokenType', 'uploadId', 'transferId'],
       getUploadStatus: ['operation', 'jobId'],
-      deleteUpload: ['operation', 'uploadId']
+      deleteUpload: ['operation', 'uploadId'],
+      uploadInline: ['operation', 'tokenType', 'fileName', 'contentType', 'sizeBytes', 'submissionId', 'attachment', 'contentBase64']
     }
     if (Object.keys(input).some(key => !allowed[input.operation].includes(key))) invalid('The operation contains unsupported control-plane fields.')
     const { settings } = require('./uploads')
     const limits = settings(config)
     const { UUID } = require('./storage')
-    if (input.operation === 'prepareUpload') {
+    if (['prepareUpload', 'uploadInline'].includes(input.operation)) {
+      if (input.attachment !== undefined && !validWorkerAttachment(input.attachment)) {
+        invalid('Worker attachment requires an exact project ID and an optional matching document/version target.')
+      }
       if (typeof input.fileName !== 'string' || !input.fileName.trim() || Buffer.byteLength(input.fileName) > 255 ||
           /[\u0000-\u001f\u007f"\\/]/.test(input.fileName) ||
           !limits.contentTypes.includes(input.contentType) || !Number.isSafeInteger(input.sizeBytes) ||
           input.sizeBytes < 1 || input.sizeBytes > limits.maxBytes || !UUID.test(input.submissionId ?? '')) {
         invalid('Upload metadata requires a safe filename, supported contentType, sizeBytes within the deployment limit and UUID submissionId.')
+      }
+      if (input.operation === 'uploadInline') {
+        if (Buffer.byteLength(JSON.stringify(input)) > MAX_REQUEST_BYTES) {
+          throw new ProxyError(413, 'REQUEST_TOO_LARGE', 'The complete inline JSON request exceeds 64 KiB.')
+        }
+        if (input.tokenType !== 'Bearer' || !validWorkerAttachment(input.attachment) ||
+            typeof input.contentBase64 !== 'string' || !input.contentBase64.length ||
+            input.contentBase64.length > Math.ceil(MAX_REQUEST_BYTES / 3) * 4 ||
+            !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input.contentBase64)) {
+          invalid('Inline uploads require an individual Bearer grant, attachment target and canonical base64 file bytes.')
+        }
+        const bytes = Buffer.from(input.contentBase64, 'base64')
+        if (bytes.length !== input.sizeBytes || bytes.toString('base64') !== input.contentBase64) {
+          invalid('Inline file bytes must be canonical base64 and match sizeBytes exactly.')
+        }
       }
     } else if (!UUID.test((input.operation === 'getUploadStatus' ? input.jobId : input.uploadId) ?? '')) {
       invalid('The upload or job identifier must be a UUID.')
@@ -291,4 +334,4 @@ function validateToken (token) {
   return token
 }
 
-module.exports = { ProxyError, UPLOAD_OPERATIONS, ESM_API_VERSION, validateConfig, validateIdentityConfig, parseBody, validateInput, validateToken }
+module.exports = { ProxyError, UPLOAD_OPERATIONS, ESM_API_VERSION, validateConfig, validateIdentityConfig, parseBody, validateInput, validateToken, validWorkerAttachment }

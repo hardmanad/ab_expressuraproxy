@@ -2,6 +2,8 @@ const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { pathToFileURL } = require('node:url')
 const path = require('node:path')
+const fs = require('node:fs')
+const vm = require('node:vm')
 
 const modulePromise = import(pathToFileURL(path.resolve(__dirname, '../src/dx-excshell-1/web-src/src/session.js')))
 const context = { imsOrg: 'publisher-org', imsToken: 'sensitive-token' }
@@ -22,6 +24,258 @@ const customerPage = (customers = [customer], nextCursor = null) => ({ environme
 const disablingAccess = { ...listingAccess, permissions: ['customers:read', 'customers:offboard'],
   capabilities: { ...listingAccess.capabilities, customerDisabling: true } }
 const enablingAccess = { ...disablingAccess, capabilities: { ...disablingAccess.capabilities, customerEnabling: true } }
+const canonicalJob = { jobId: '00000000-0000-4000-8000-000000000001', status: 'blocked',
+  phase: 'draining_work', retryAllowed: false, message: 'Old offboarding summary' }
+const deletingCustomer = {
+  ...customer, connectionStatus: 'suspended', offboarding: canonicalJob,
+  deletion: { ...canonicalJob, status: 'running', automatic: true,
+    message: 'Account closed; integration data removal is scheduled within 24 hours.',
+    blockers: [], overdue: false, resumeAfter: null, removeBy: '2026-12-19T16:30:00.000Z' }
+}
+
+function renderedCustomers (overrides = {}) {
+  class Node {
+    constructor (tag) {
+      this.tag = tag
+      this.children = []
+      this.attributes = {}
+      this.dataset = {}
+      this.events = {}
+    }
+
+    append (...nodes) { this.children.push(...nodes) }
+    prepend (...nodes) { this.children.unshift(...nodes) }
+    replaceChildren (...nodes) { this.children = nodes }
+    setAttribute (key, value) { this.attributes[key] = value }
+    addEventListener (name, handler) { this.events[name] = handler }
+    querySelector () { return null }
+    focus () {}
+  }
+  const root = new Node('main')
+  const source = fs.readFileSync(path.resolve(__dirname, '../src/dx-excshell-1/web-src/src/index.js'), 'utf8')
+    .replace(/^import .+\n/gm, '').replace(/\nstart\(\)\s*$/, '\n')
+  const context = vm.createContext({
+    document: { querySelector: () => root, createElement: tag => new Node(tag), createElementNS: (_, tag) => new Node(tag) },
+    window: { addEventListener () {} }
+  })
+  vm.runInContext(source, context)
+  const view = { state: 'authorized', access: enablingAccess,
+    collection: { state: 'ready', page: 1, customers: [customer], canPrevious: false, canNext: true }, ...overrides }
+  context.render(view)
+  const descendants = node => [node, ...node.children.flatMap(descendants)]
+  const nodes = descendants(root)
+  return { root, nodes, byAction: action => nodes.find(node => node.dataset.action === action), descendants }
+}
+
+test('rendered access controls follow selection status, offboarding and busy states', () => {
+  for (const [status, disable, enable] of [[undefined, true, true], ['active', false, true], ['suspended', true, false]]) {
+    const ui = renderedCustomers({ selectedCustomer: status ? { ...customer, connectionStatus: status } : undefined })
+    assert.equal(ui.byAction('reviewDisable').disabled, disable)
+    assert.equal(ui.byAction('reviewEnable').disabled, enable)
+  }
+  for (const overrides of [
+    { selectedCustomer: { ...customer, offboarding: { message: 'Cleanup in progress' } } },
+    { selectedCustomer: customer, disabling: { state: 'saving', operation: 'disable' } },
+    { selectedCustomer: customer, access: listingAccess },
+    { selectedCustomer: customer, collection: { state: 'loading', page: 1 } }
+  ]) {
+    const ui = renderedCustomers(overrides)
+    assert.equal(ui.byAction('reviewDisable').disabled, true)
+    assert.equal(ui.byAction('reviewEnable').disabled, true)
+  }
+})
+
+test('pagination renders below the table with labelled arrows and page-boundary states', () => {
+  const ui = renderedCustomers()
+  const card = ui.nodes.find(node => node.className === 'customers-card')
+  const footer = card.children.find(node => node.tag === 'footer')
+  assert.ok(card.children.indexOf(footer) > card.children.findIndex(node => node.className === 'table-container'))
+  for (const [action, label, disabled] of [['previousCustomers', 'Previous page', true], ['nextCustomers', 'Next page', false]]) {
+    const button = ui.byAction(action)
+    assert.ok(ui.descendants(footer).includes(button))
+    assert.equal(button.attributes['aria-label'], label)
+    assert.equal(button.disabled, disabled)
+  }
+  assert.equal(renderedCustomers({ collection: { state: 'ready', page: 2, customers: [], canPrevious: true, canNext: false } })
+    .byAction('nextCustomers').disabled, true)
+})
+
+test('confirmation remains explicit and error/empty collection states stay distinct', () => {
+  const ui = renderedCustomers({ selectedCustomer: customer, disabling: { state: 'review', operation: 'disable' } })
+  const input = ui.nodes.find(node => node.id === 'confirmation-host')
+  const confirm = ui.nodes.find(node => node.textContent === 'Confirm disable')
+  assert.equal(confirm.disabled, true)
+  input.value = 'wrong.my.workfront.com'
+  input.events.input()
+  assert.equal(confirm.disabled, true)
+  input.value = customer.workfrontHost
+  input.events.input()
+  assert.equal(confirm.disabled, false)
+  for (const state of ['error', 'ready']) {
+    const result = renderedCustomers({ collection: { state, page: 1, customers: [], message: 'Retry this page.' } })
+    assert.equal(result.nodes.find(node => node.className === 'empty-state').textContent,
+      state === 'error' ? 'Connections could not be loaded.' : 'No connections to display.')
+    assert.equal(Boolean(result.byAction('retryCustomers')), state === 'error')
+  }
+})
+
+test('administrator rendering shows real deletion phases and waits instead of the canonical blocked summary', () => {
+  for (const [changes, title, stage] of [
+    [{ phase: 'removing_remote_subscriptions' }, 'Background cleanup scheduled', 'Removing managed event subscriptions'],
+    [{ phase: 'fencing', resumeAfter: '2026-12-18T17:00:00.000Z', blockers: ['EXECUTIONS_DRAINING'] },
+      'Background cleanup - safety wait', 'Waiting for final erasure safety window'],
+    [{ phase: 'removing_database' }, 'Background cleanup scheduled', 'Removing integration tracking'],
+    [{ overdue: true }, 'Cleanup overdue - publisher attention required', 'Draining existing work']
+  ]) {
+    const row = { ...deletingCustomer, deletion: { ...deletingCustomer.deletion, ...changes } }
+    const ui = renderedCustomers({ selectedCustomer: row,
+      collection: { state: 'ready', page: 1, customers: [row] } })
+    const text = ui.nodes.map(node => node.textContent).join(' ')
+    assert.ok(text.includes(title))
+    assert.ok(text.includes(stage))
+    assert.ok(text.includes(canonicalJob.jobId))
+    assert.ok(!text.includes('Old offboarding summary'))
+    assert.ok(!text.includes('Offboarding blocked'))
+    assert.equal(ui.byAction('reviewEnable').disabled, true)
+    assert.equal(ui.byAction('reviewDisable').disabled, true)
+  }
+})
+
+test('background customer rows are valid but remain unselectable and malformed deletion state fails explicitly', async () => {
+  const { createAdminSession } = await modulePromise
+  for (const deletion of [
+    deletingCustomer.deletion,
+    { ...deletingCustomer.deletion, status: 'blocked', phase: 'removing_sessions', blockers: ['CONTINUATION_IN_PROGRESS'] },
+    { ...canonicalJob, status: 'complete', phase: 'completed', blockers: [], resumeAfter: null, overdue: false }
+  ]) {
+    const views = []
+    const calls = []
+    const session = createAdminSession(async route => {
+      calls.push(route)
+      return route === 'access' ? enablingAccess : customerPage([{ ...deletingCustomer, deletion }])
+    }, view => views.push(view))
+    await session.connect(context)
+    assert.equal(views.at(-1).collection.state, 'ready')
+    session.selectCustomer(customer.tenantId, customer.connectionId)
+    session.reviewEnable()
+    await session.enableCustomer(customer.workfrontHost)
+    assert.equal(views.at(-1).selectedCustomer, undefined)
+    assert.deepEqual(calls, ['access', 'customers'])
+    session.close()
+  }
+  for (const changes of [
+    { jobId: '00000000-0000-4000-8000-000000000002' }, { phase: 'invented' }, { removeBy: 'not-a-date' },
+    { resumeAfter: 'not-a-date' }, { status: 'complete' }, { blockers: ['invented'] }, { ciphertext: 'private-secret' }
+  ]) {
+    const views = []
+    const row = { ...deletingCustomer, deletion: { ...deletingCustomer.deletion, ...changes } }
+    const session = createAdminSession(async route => route === 'access' ? enablingAccess : customerPage([row]),
+      view => views.push(view))
+    await session.connect(context)
+    assert.equal(views.at(-1).collection.state, 'error')
+    assert.equal(views.at(-1).collection.customers, undefined)
+    assert.ok(!JSON.stringify(views).includes('private-secret'))
+    session.close()
+  }
+})
+
+test('background cleanup never refreshes without an explicit request', async t => {
+  const { createAdminSession } = await modulePromise
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const views = []
+  const calls = []
+  const other = { ...customer, tenantId: 'other_tenant_identity', connectionId: 'other_connection_identity' }
+  const session = createAdminSession(async route => {
+    calls.push(route)
+    return route === 'access' ? enablingAccess : customerPage([deletingCustomer, other])
+  }, view => views.push(view))
+  await session.connect(context)
+  const ready = views.at(-1)
+  t.mock.timers.tick(300000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['access', 'customers'])
+  assert.equal(views.at(-1), ready)
+  session.selectCustomer(other.tenantId, other.connectionId)
+  session.reviewDisable()
+  const confirmation = views.at(-1)
+  t.mock.timers.tick(60000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 2)
+  assert.equal(views.at(-1), confirmation)
+  session.cancelDisable()
+  session.selectCustomer(other.tenantId, other.connectionId)
+  const deselected = views.at(-1)
+  t.mock.timers.tick(300000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 2)
+  assert.equal(views.at(-1), deselected)
+  await session.refreshCustomers()
+  assert.equal(calls.length, 3)
+  session.close()
+  t.mock.timers.tick(60000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 3)
+})
+
+test('shell context updates preserve the page and confirmation until an explicit refresh uses the latest token', async () => {
+  const { createAdminSession } = await modulePromise
+  const views = []
+  const calls = []
+  const session = createAdminSession(async (route, input) => {
+    calls.push({ route, input })
+    return route === 'access' ? enablingAccess : customerPage()
+  }, view => views.push(view))
+  await session.updateContext(context)
+  const ready = views.at(-1)
+  await session.updateContext(context)
+  assert.equal(views.at(-1), ready)
+  session.selectCustomer(customer.tenantId, customer.connectionId)
+  session.reviewDisable()
+  const confirmation = views.at(-1)
+  const renewed = { ...context, imsToken: 'renewed-sensitive-token' }
+  await session.updateContext(renewed)
+  assert.equal(views.at(-1), confirmation)
+  assert.deepEqual(calls.map(call => call.route), ['access', 'customers'])
+  await session.refreshCustomers()
+  assert.deepEqual(calls.map(call => call.route), ['access', 'customers', 'customers'])
+  assert.deepEqual(calls.at(-1).input, renewed)
+  assert.equal(views.at(-1).selectedCustomer, undefined)
+  assert.ok(!JSON.stringify(views).includes('sensitive-token'))
+  session.close()
+  await session.updateContext(context)
+  assert.equal(views.at(-1).state, 'closed')
+  assert.equal(calls.length, 3)
+})
+
+test('shell sign-out or org changes invalidate pending work without automatically loading another list', async () => {
+  const { createAdminSession } = await modulePromise
+  for (const next of [undefined, { imsOrg: context.imsOrg }, { ...context, imsOrg: 'different-org' }]) {
+    const views = []
+    const calls = []
+    let release
+    let signal
+    const session = createAdminSession(async (route, input, pendingSignal) => {
+      calls.push(route)
+      if (route === 'access') return listingAccess
+      signal = pendingSignal
+      return new Promise(resolve => { release = resolve })
+    }, view => views.push(view))
+    const pending = session.updateContext(context)
+    await new Promise(resolve => setImmediate(resolve))
+    await session.updateContext(next)
+    assert.equal(signal.aborted, true)
+    assert.equal(views.at(-1).state, 'expired')
+    assert.equal(views.at(-1).collection, undefined)
+    release(customerPage())
+    await pending
+    await session.updateContext(context)
+    await session.refreshCustomers()
+    assert.deepEqual(calls, ['access', 'customers'])
+    assert.equal(views.at(-1).state, 'expired')
+    assert.ok(!JSON.stringify(views).includes(customer.connectionId))
+    session.close()
+  }
+})
 
 test('a disabled organization remains selectable for explicit enabling and refreshes to active after confirmation', async () => {
   const { createAdminSession } = await modulePromise

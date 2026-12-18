@@ -3,10 +3,11 @@ const { test } = require('node:test')
 const { Readable } = require('node:stream')
 const { randomUUID, createHash } = require('node:crypto')
 const { createUploadService, dispatchWorker, settings } = require('../actions/workfront-proxy/uploads')
-const { UploadStore, objectKey } = require('../actions/workfront-proxy/storage')
+const { UploadStore, objectKey, withStorageCapabilityCache } = require('../actions/workfront-proxy/storage')
 const { verifiedOwner } = require('../actions/workfront-proxy/identity')
 const { validateInput, ProxyError } = require('../actions/workfront-proxy/validation')
 const { createAction } = require('../actions/workfront-proxy')
+const { withTimingContext } = require('../actions/timing')
 
 const owner = 'a'.repeat(64)
 const other = 'b'.repeat(64)
@@ -24,6 +25,118 @@ const config = {
 function metadata () {
   return { operation: 'prepareUpload', fileName: 'export.png', contentType: 'image/png', sizeBytes: 3, submissionId: randomUUID() }
 }
+
+test('worker attachment targets are tenant-only and reject partial targets and control-plane overrides', () => {
+  const input = { ...metadata(), attachment: { projectId: 'c'.repeat(32) } }
+  assert.throws(() => validateInput(input, config), { code: 'INVALID_INPUT' })
+  for (const attachment of [
+    { projectId: 'https://other.example' },
+    { projectId: 'c'.repeat(32), documentId: 'd'.repeat(32) },
+    { projectId: 'c'.repeat(32), expectedVersionId: 'e'.repeat(32) },
+    { projectId: 'c'.repeat(32), verifiedWorkerToken: 'untrusted' }
+  ]) {
+    assert.throws(() => validateInput({ ...input, attachment }, { ...config, serviceMode: 'multiTenant' }), { code: 'INVALID_INPUT' })
+  }
+})
+
+function signingFiles () {
+  const calls = []
+  return {
+    calls,
+    generatePresignURL: async (key, options) => {
+      calls.push({ key, ...options })
+      const query = new URLSearchParams({
+        sp: options.permissions, sr: 'b',
+        se: new Date(Date.now() + options.expiryInSeconds * 1000).toISOString()
+      })
+      return `https://storage.example/${key}?${query}`
+    }
+  }
+}
+
+test('one invocation reuses in-flight internal signatures across stores, not metadata or conditional writes', async () => {
+  const files = signingFiles()
+  const requests = []
+  const fetch = async (url, options) => {
+    requests.push({ url, ...options })
+    return new Response(String(requests.length))
+  }
+  const first = new UploadStore(files, fetch)
+  const second = new UploadStore(files, fetch)
+  await withStorageCapabilityCache(async () => {
+    const reads = await Promise.all([first.request('tenant/control', 'r'), second.request('tenant/control', 'r')])
+    assert.deepEqual(await Promise.all(reads.map(response => response.text())), ['1', '2'])
+    await first.request('tenant/control', 'w', { method: 'PUT', headers: { 'If-Match': '"1"' }, body: 'first' })
+    await second.request('tenant/control', 'w', { method: 'PUT', headers: { 'If-Match': '"2"' }, body: 'second' })
+  })
+  assert.equal(files.calls.length, 2)
+  assert.equal(requests.length, 4)
+  assert.deepEqual(requests.slice(2).map(request => [request.headers['If-Match'], request.body]),
+    [['"1"', 'first'], ['"2"', 'second']])
+})
+
+test('capability reuse is isolated by invocation, Files client, object, permission and lifetime; external grants are never reused', async () => {
+  const files = signingFiles()
+  const otherFiles = signingFiles()
+  const store = new UploadStore(files)
+  await withStorageCapabilityCache(async () => {
+    await store.capability('tenant/control', 'r', 60, 'internal')
+    await withStorageCapabilityCache(() => store.capability('tenant/control', 'r', 60, 'internal'))
+    await new UploadStore(otherFiles).capability('tenant/control', 'r', 60, 'internal')
+    await store.capability('other-tenant/control', 'r', 60, 'internal')
+    await store.capability('tenant/control', 'w', 60, 'internal')
+    await store.capability('tenant/control', 'r', 600, 'internal')
+    await store.capability('tenant/control', 'r')
+    await store.capability('tenant/control', 'r')
+  })
+  assert.equal(files.calls.length, 6)
+  assert.equal(otherFiles.calls.length, 1)
+  await Promise.all([1, 2].map(() => withStorageCapabilityCache(
+    () => store.capability('tenant/control', 'r', 60, 'internal'))))
+  assert.equal(files.calls.length, 8)
+  await store.capability('tenant/control', 'r', 60, 'internal')
+  await store.capability('tenant/control', 'r', 60, 'internal')
+  assert.equal(files.calls.length, 10)
+})
+
+test('internal capabilities refresh before expiry and callers cannot mutate the cached grant', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const files = signingFiles()
+  const store = new UploadStore(files)
+  await withStorageCapabilityCache(async () => {
+    const first = await store.capability('tenant/control', 'r', 60, 'internal')
+    const original = first.url
+    first.url = 'https://untrusted.example/'
+    first.expiresAt = 0
+    assert.equal((await store.capability('tenant/control', 'r', 60, 'internal')).url, original)
+    t.mock.timers.tick(50000)
+    const renewed = await Promise.all([1, 2].map(() => store.capability('tenant/control', 'r', 60, 'internal')))
+    assert.equal(files.calls.length, 2)
+    assert.notEqual(renewed[0].url, original)
+    assert.equal(renewed[0].url, renewed[1].url)
+  })
+})
+
+test('failed or invalid signing is not cached and storage authorization errors evict without retrying a request', async () => {
+  const files = signingFiles()
+  const issue = files.generatePresignURL
+  let attempts = 0
+  files.generatePresignURL = async (...args) => {
+    if (++attempts === 1) throw new Error('Signing unavailable')
+    if (attempts === 2) return 'https://storage.example/incorrect?sp=r&sr=b&se=invalid'
+    return issue(...args)
+  }
+  let requests = 0
+  const store = new UploadStore(files, async () => new Response(null, { status: ++requests === 1 ? 403 : 200 }))
+  await withStorageCapabilityCache(async () => {
+    await assert.rejects(store.request('tenant/control', 'r'), /Signing unavailable/)
+    await assert.rejects(store.request('tenant/control', 'r'), { code: 'STORAGE_CAPABILITY_INVALID' })
+    assert.equal((await store.request('tenant/control', 'r')).status, 403)
+    assert.equal(requests, 1)
+    assert.equal((await store.request('tenant/control', 'r')).status, 200)
+    assert.equal(attempts, 4)
+  })
+})
 
 function memoryStore () {
   let data = { uploads: [] }
@@ -139,6 +252,9 @@ test('validates upload metadata and strict fields without imposing Runtime byte 
   ]) assert.throws(() => validateInput({ ...metadata(), ...extra }, config), { code: 'INVALID_INPUT' })
   assert.equal(validateInput({ ...metadata(), sizeBytes: config.upload.maxBytes }, config).sizeBytes, config.upload.maxBytes)
   assert.throws(() => settings({ ...config, upload: { ...config.upload, workerMs: 600001 } }))
+  for (const concurrency of [{ maxConcurrentPerUser: null }, { maxConcurrentPerTenant: null }]) {
+    assert.throws(() => settings({ ...config, upload: { ...config.upload, ...concurrency } }), { code: 'CONFIGURATION_ERROR' })
+  }
 })
 
 test('finish verifies size, commits one atomic job, blocks refresh and does not persist credentials', async () => {
@@ -207,6 +323,50 @@ test('streams sealed bytes using verified multipart field, exact length and one 
   const status = await h.action.handle({ operation: 'getUploadStatus', jobId: worker.jobId }, owner)
   assert.equal(status.data.handle, 'handle-1')
   await assert.rejects(h.action.handle({ operation: 'getUploadStatus', jobId: worker.jobId }, other), { code: 'UPLOAD_NOT_OWNED' })
+})
+
+test('healthy status polling is read-only, and a stale snapshot cannot overwrite newly completed work', async t => {
+  const storage = memoryStore()
+  const { h, worker } = await queued(storage)
+  const edits = t.mock.method(storage, 'edit')
+  for (let index = 0; index < 3; index++) {
+    assert.equal((await h.action.handle({ operation: 'getUploadStatus', jobId: worker.jobId }, owner)).data.state, 'queued')
+  }
+  assert.equal(edits.mock.callCount(), 0)
+  await h.action.runWorker(worker)
+  const snapshot = { ...storage.data.uploads[0], state: 'queued', queuedAt: 0 }
+  storage.getUpload = async () => snapshot
+  const status = await h.action.handle({ operation: 'getUploadStatus', jobId: worker.jobId }, owner)
+  assert.equal(status.data.state, 'completed')
+  assert.equal(status.data.handle, 'handle-1')
+  assert.equal(status.data.error, undefined)
+  delete storage.getUpload
+  await storage.edit(data => {
+    Object.assign(data.uploads[0], { state: 'queued', queuedAt: 0 })
+    delete data.uploads[0].handle
+  })
+  const stale = await h.action.handle({ operation: 'getUploadStatus', jobId: worker.jobId }, owner)
+  assert.equal(stale.data.state, 'outcomeUnknown')
+  assert.equal(stale.data.error.code, 'UPLOAD_WORKER_STALE')
+});
+
+test('upload timings separate staging, dispatch, sealing and transfer without logging credentials or handles', async () => {
+  const logs = []
+  await withTimingContext({ action: 'workfront-upload-worker' }, async () => {
+    const storage = memoryStore()
+    const { h, worker } = await queued(storage)
+    assert.equal((await h.action.runWorker(worker)).state, 'completed')
+  }, { debug: line => logs.push(JSON.parse(line)) })
+  for (const stage of ['upload.capability', 'upload.staging-verify', 'upload.queue',
+    'upload.dispatch', 'upload.seal', 'upload.stream-open', 'upload.workfront-transfer', 'upload.workfront-response']) {
+    assert.ok(logs.some(log => log.stage === stage && log.outcome === 'success'), stage)
+  }
+  const transfer = logs.find(log => log.stage === 'upload.workfront-transfer')
+  assert.match(transfer.submissionId, /^[a-f0-9-]{36}$/)
+  assert.match(transfer.jobId, /^[a-f0-9-]{36}$/)
+  assert.equal(transfer.sizeBytes, 3)
+  assert.ok(Number.isFinite(transfer.queueWaitMs))
+  assert.ok(!JSON.stringify(logs).match(/wf-sensitive-token|handle-1|export\.png|signature/))
 })
 
 test('changed source fails before Workfront; uncertain transfers and ambiguous dispatch never retry or fabricate handles', async () => {

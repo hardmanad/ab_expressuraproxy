@@ -83,7 +83,7 @@ function invalidUpstream (status) {
 
 function createAction (config, dependencies = {}) {
   const fetch = dependencies.fetch ?? globalThis.fetch
-  const logger = dependencies.logger ?? createLogger('expressuraproxy/oauth-code-exchange', { level: 'info' })
+  const logger = dependencies.logger ?? createLogger('expressuraproxy/oauth-code-exchange', { level: 'debug' })
   return async function main (params) {
     const requestId = randomUUID()
     const started = Date.now()

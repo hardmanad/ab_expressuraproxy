@@ -8,6 +8,8 @@ const RECORD_ID = /^[A-Za-z0-9_-]{16,128}$/
 const CUSTOMER = /^[a-fA-F0-9]{32}$/
 const WORKFRONT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.my\.workfront\.(?:adobe\.com|com)$/
 const BINDING_FIELDS = ['environment', 'organizationId', 'tenantId', 'connectionId', 'customerId', 'host']
+const MAX_CONNECTION_WRITERS = 8
+const METADATA_WRITE_ATTEMPTS = MAX_CONNECTION_WRITERS * 2
 const hash = value => createHash('sha256').update(value).digest('hex')
 const connectionRevision = (current, claim) => hash(JSON.stringify([current.data, current.etag, claim?.etag ?? null]))
 const connectionBindingHash = connection => hash(JSON.stringify(BINDING_FIELDS.map(key => connection[key])))
@@ -35,7 +37,7 @@ function validOffboardingFence (value) {
 
 function validConnectionWriters (writers, sessions = false) {
   const fields = sessions ? ['id', 'sessionHash', 'startedAt'] : ['id', 'startedAt']
-  return Array.isArray(writers) && writers.length <= 8 && new Set(writers.map(item => item?.id)).size === writers.length &&
+  return Array.isArray(writers) && writers.length <= MAX_CONNECTION_WRITERS && new Set(writers.map(item => item?.id)).size === writers.length &&
     writers.every(item => item && Object.keys(item).length === fields.length &&
       Object.keys(item).every(key => fields.includes(key)) &&
       typeof item.id === 'string' && UUID.test(item.id) &&
@@ -109,7 +111,8 @@ function validOffboarding (job, connection) {
 
 async function claimConnectionWriter (store, connection, field, writer, label, busyCode, checkpoint = false) {
   if (!connectionIsValid(connection, connection?.organizationId)) throw invalidRecord()
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempts = field === 'metadataWriters' ? METADATA_WRITE_ATTEMPTS : 3
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const current = await store.connection(connection.organizationId, connection.connectionId)
     if (!store.matches(current.data, { ...connection, environment: store.environment }) ||
         (checkpoint ? current.data.offboarding?.erasureFencedAt !== undefined
@@ -117,7 +120,7 @@ async function claimConnectionWriter (store, connection, field, writer, label, b
       throw new ProxyError(403, 'TENANT_CONNECTION_SUSPENDED', `${label} writes are disabled for this connection.`)
     }
     const writers = current.data[field] ?? []
-    if (writers.length >= 8) {
+    if (writers.length >= MAX_CONNECTION_WRITERS) {
       throw new ProxyError(429, busyCode, `${label} writes are full or uncertain. Reconciliation is required before admitting more writes.`)
     }
     try {
@@ -125,13 +128,14 @@ async function claimConnectionWriter (store, connection, field, writer, label, b
         { ...current.data, [field]: [...writers, writer] }, current.etag)
       return writer
     } catch (error) {
-      if (!(error instanceof ProxyError) || error.code !== 'TENANT_REGISTRY_BUSY' || attempt === 2) throw error
+      if (!(error instanceof ProxyError) || error.code !== 'TENANT_REGISTRY_BUSY' || attempt === attempts - 1) throw error
     }
   }
 }
 
 async function releaseConnectionWriter (store, connection, field, writer) {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempts = field === 'metadataWriters' ? METADATA_WRITE_ATTEMPTS : 3
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const current = await store.connection(connection.organizationId, connection.connectionId)
     if (!store.matches(current.data, { ...connection, environment: store.environment })) throw invalidRecord()
     const existing = current.data[field]?.find(item => item.id === writer.id)
@@ -142,7 +146,7 @@ async function releaseConnectionWriter (store, connection, field, writer) {
         { ...current.data, [field]: current.data[field].filter(item => item.id !== writer.id) }, current.etag)
       return
     } catch (error) {
-      if (!(error instanceof ProxyError) || error.code !== 'TENANT_REGISTRY_BUSY' || attempt === 2) throw error
+      if (!(error instanceof ProxyError) || error.code !== 'TENANT_REGISTRY_BUSY' || attempt === attempts - 1) throw error
     }
   }
 }
@@ -403,4 +407,4 @@ async function createTenantRegistry (config, dependencies = {}) {
   return new TenantRegistry(config, files, dependencies.fetch)
 }
 
-module.exports = { TenantRegistry, createTenantRegistry, connectionIsValid, connectionRevision, connectionBindingHash, validOffboardingFence, validDrainAssessment, ORGANIZATION, WORKFRONT_HOST }
+module.exports = { TenantRegistry, createTenantRegistry, connectionIsValid, connectionRevision, connectionBindingHash, validOffboardingFence, validDrainAssessment, ORGANIZATION, WORKFRONT_HOST, METADATA_WRITE_ATTEMPTS }

@@ -107,6 +107,80 @@ allocation, never discarding staged bytes. Different metadata with the same
 submission UUID returns `UPLOAD_SUBMISSION_CONFLICT`. Closed or expired
 allocations cannot be reopened.
 
+### Opt-in tenant transfer and attachment
+
+Updated tenant callers request `getTenantSubmissionContext` with
+`includeWorkerAttachment: true` (alongside `includeUploadConcurrency: true`).
+Only that opt-in adds `upload.workerAttachment: true`; older response shapes
+remain unchanged. Deploy both backend actions before reloading the add-on.
+
+When advertised, include `attachment` in `prepareUpload`:
+
+```json
+{
+  "projectId": "<32_HEX_PROJECT_ID>",
+  "documentId": "<OPTIONAL_32_HEX_EXISTING_DOCUMENT_ID>",
+  "expectedVersionId": "<OPTIONAL_32_HEX_EXISTING_VERSION_ID>"
+}
+```
+
+Omit both target fields for a new document; supply both for a new version.
+The exact target is durably bound into the allocation metadata digest.
+Reusing a submission UUID with another target returns
+`UPLOAD_SUBMISSION_CONFLICT`. The operation ID is the submission UUID.
+Do not call `attachVersion` or `attachTenantDocument` for these jobs.
+
+### Opt-in tiny-file inline transfer and attachment
+
+Request `getTenantSubmissionContext` with `includeInlineUpload: true` to receive
+`upload.inlineMaxRequestBytes: 65536`. Older callers receive no additional field.
+Eligible tenant callers send one request with the individual Workfront token in
+the existing header:
+
+```json
+{
+  "operation": "uploadInline",
+  "tokenType": "Bearer",
+  "submissionId": "<UUID>",
+  "fileName": "export.jpg",
+  "contentType": "image/jpeg",
+  "sizeBytes": 3,
+  "attachment": { "projectId": "<32_HEX_PROJECT_ID>" },
+  "contentBase64": "YWJj"
+}
+```
+
+`attachment` uses the same optional paired DOCU/DOCV target fields above.
+`contentBase64` must be canonical, nonempty and decode to exactly `sizeBytes`.
+The **entire serialized UTF-8 JSON request** must be at most 65,536 bytes,
+including base64 expansion and metadata. A raw 64 KiB file does not fit; the raw
+budget is approximately 48 KiB minus metadata. Do not raise the request ceiling.
+Files exceeding this budget, or callers without the capability, use staging.
+
+HTTP **200** returns `{ submissionId, uploadId, jobId, document: { ID, name,
+currentVersionID } }` only after the existing guarded operation and tracking
+complete. No prepare, storage PUT, finish, worker dispatch or browser polling is
+needed on success. Admission caps and reserved-byte quotas still apply.
+Submission identity binds the file's SHA-256 digest, metadata and attachment
+target; different bytes or targets cannot reuse it. A repeated completed
+submission returns its confirmed result without another provider POST.
+
+Inline and staged worker attachments share the same completion coordinator.
+On Files, the completed operation, tracked attachment and optional completed DOCV
+target lock commit atomically in one conditional ledger write. Database retains
+ordered operation/tracking/target writes, using the original claim revisions
+without redundant completion rereads. Ownership and target-lock checks remain
+mandatory; completion is never reported from a partial or rejected checkpoint.
+
+Keep the submission UUID and any returned job reference. Concurrent duplicates,
+timeouts and unknown outcomes require reconciliation, never a new inline
+request, staged fallback or separate attachment. Existing submission/operation
+status routes remain the recovery authority; `getUploadStatus` can inspect a
+known job but must not trigger another transfer. File bytes remain in invocation
+memory and are not saved to application metadata or logs; Adobe Runtime's
+activation-input retention policies still apply. Inline transfer is bounded to
+30 seconds and the public action allows 120 seconds for the full operation.
+
 Capabilities permit writes to one unpredictable private staging object only.
 They contain no namespace key, listing, read or delete grant. Treat the returned
 URL as a secret: do not log or persist its query/signature.
@@ -208,9 +282,30 @@ It then uses `Files.createReadStream` and a backpressured multipart stream:
 content type, exact Content-Length and the selected Workfront token transport.
 The field is verified against Workfront's public `workfront-api` 8.1.1 SDK
 (`uploadFileContent` / `NodeApi.uploadFromStream`). No internal UI endpoint,
-URL-import API, document creation or approval call is made by the worker.
+URL-import API or approval creation call is made by the worker.
+Legacy jobs only return the upload handle. For opted-in tenant jobs, the same
+worker subsequently runs the existing guarded DOCU/DOCV attachment coordinator,
+including approval-state reads for existing versions, durable operation/target
+claims, currentness/permission checks and tracked confirmation. Startup identity
+is reused only within the invocation; fresh pre-write checks remain for both
+provider writes.
+Validated successful DOCU/DOCV responses supply the attachment identities. The
+coordinator writes one completed operation result, then tracks the intent,
+without a redundant post-write document GET or intermediate confirmed write.
+Older confirmed records remain reconcilable without another provider POST.
 
 ## 5. Poll the job
+
+For opted-in jobs, transfer completion alone is reported as `uploading`, without
+a handle. `completed` additionally includes `document: { ID, name,
+currentVersionID }` only after the exact durable attachment operation completes
+and its intent confirms the same document/version.
+Known rejection is `failed`; uncertain attachment is `outcomeUnknown`, with the
+existing error envelope. A lost final-write acknowledgment is reconciled from
+durable completion without another provider POST. A worker interrupted before
+confirmation remains pending until polling times out; retain its references and
+use the existing version-operation reconciliation flow, never start another
+upload or fall back to browser attachment.
 
 ```json
 {"operation":"getUploadStatus","jobId":"<JOB_UUID>"}
@@ -235,6 +330,9 @@ HTTP **200**:
 Poll every **2 seconds**, allowing up to **12 minutes** including queueing.
 Polling is safe; if it times out, retain identifiers and reconcile, do not
 automatically call finish with a new transfer.
+Ordinary polls use owner-scoped metadata reads, not ledger-write permits.
+Actual stale transitions are conditionally persisted against fresh state;
+Database reservation recovery, erasure fences and migration guards remain.
 
 States: `queued`, `uploading` (including sealing), `completed`, `failed`,
 `outcomeUnknown`. Only completed includes a confirmed handle. Failed/unknown
@@ -284,6 +382,8 @@ WORKFRONT_UPLOAD_RETENTION_SECONDS=86400
 WORKFRONT_UPLOAD_WORKER_MS=480000
 WORKFRONT_UPLOAD_USER_QUOTA_BYTES=209715200
 WORKFRONT_UPLOAD_ORG_QUOTA_BYTES=5368709120
+WORKFRONT_UPLOAD_CONCURRENCY_PER_USER=3
+WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT=6
 WORKFRONT_UPLOAD_CONTENT_TYPES=image/png,image/jpeg,image/webp,video/mp4,application/pdf
 ```
 
@@ -294,6 +394,19 @@ declared bytes; scoped SAS cannot enforce a hard byte ceiling on a malicious
 direct PUT. Actual size is verified before transfer, and unsubmitted staging
 is removed after allocation/capability expiry. This is not a physical storage
 quota enforcement claim.
+
+For multitenant submissions, both storage implementations atomically enforce the
+configured execution caps (`1 <= per-user <= per-tenant <= 50`); all byte and
+allocation quotas remain independent. Existing action configurations without
+these fields retain the old 1/user and 2/connection caps until rebuilt.
+`getTenantSubmissionContext` accepts optional `includeUploadConcurrency: true`
+to add `upload.concurrency: { perUser, perTenant }`. Omit the flag for the
+original response shape. Deploy the backend before the updated add-on; future
+cap tuning requires only backend configuration/deployment. Tune while idle
+because upload-policy changes invalidate existing readiness revisions.
+Files tenant-ledger and metadata-permit updates retry only confirmed metadata
+conflicts, up to 16 attempts; Workfront writes and uncertain outcomes are never
+automatically replayed. The existing eight-metadata-writer bound is unchanged.
 
 The 100 MiB limit is a conservative deployment policy, **not a verified
 Workfront maximum**. Files documents 200 GB objects; Runtime has 1 MiB

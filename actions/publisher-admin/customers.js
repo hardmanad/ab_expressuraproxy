@@ -4,6 +4,8 @@ const { ProxyError } = require('../approval-proxy/validation')
 const { readBody } = require('../approval-proxy/transport')
 const { TenantRegistry, createTenantRegistry, connectionRevision } = require('../tenant-registry')
 const { offboardingSummary } = require('../tenant-offboarding')
+const { DeletionStore, receiptBinding } = require('../tenant-deletion-storage')
+const { deletionSummary, deletionWaitUntil } = require('../tenant-deletion')
 const { SessionStore, validTenantSession } = require('../oauth-session/storage')
 
 const PAGE_SIZE = 25
@@ -180,6 +182,7 @@ async function listCustomers (config, query, dependencies = {}) {
   }
   const registry = dependencies.registry ?? await createTenantRegistry(config)
   registry.signal = signal
+  const deletions = new DeletionStore(registry)
   const customers = new Array(items.length)
   const connections = new Array(items.length)
   let next = 0
@@ -193,13 +196,28 @@ async function listCustomers (config, query, dependencies = {}) {
       connections[index] = connection
       const claim = await registry.customer(connection.customerId)
       const consistent = claim && registry.matches(connection, claim.data)
+      let deletion = null
+      if (connection.offboarding) {
+        const saved = await deletions.read(connection.organizationId)
+        if (saved && saved.data.phase !== 'completed') {
+          if (!registry.matches(connection, saved.data.connection) || saved.data.jobId !== connection.offboarding.jobId) throw invalidListing()
+          const checkedAt = now()
+          const waitUntil = deletionWaitUntil(saved.data, connection)
+          deletion = { ...deletionSummary(saved.data, checkedAt, connection),
+            resumeAfter: waitUntil > checkedAt ? new Date(waitUntil).toISOString() : null,
+            overdue: Boolean(saved.data.automation && saved.data.automation.removeBy <= checkedAt) }
+        } else if (saved?.data.jobId === connection.offboarding.jobId) {
+          if (saved.data.bindingDigest !== receiptBinding(registry.environment, connection) || saved.data.host !== connection.host) throw invalidListing()
+          deletion = { ...deletionSummary(saved.data, now()), resumeAfter: null, overdue: false }
+        }
+      }
       customers[index] = {
         tenantId: connection.tenantId, connectionId: connection.connectionId,
         imsOrgId: connection.organizationId,
         workfrontCustomerId: connection.customerId, workfrontHost: connection.host,
         connectionStatus: connection.state === 'active' && !consistent ? 'degraded' : connection.state,
         revision: connectionRevision(current, claim),
-        offboarding: offboardingSummary(connection)
+        offboarding: offboardingSummary(connection), deletion
       }
     }
   }))

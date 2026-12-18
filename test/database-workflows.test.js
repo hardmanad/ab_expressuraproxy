@@ -5,6 +5,221 @@ const { harness, config, context, metadata, projectId } = require('./helpers/dat
 const { COLLECTIONS } = require('../actions/database/schema')
 const { createDatabaseTenantWorkflowStore, createDatabaseTenantWorkflowServices } = require('../actions/database/workflows')
 
+test('Database inline DOCU/DOCV uploads share durable claims and return confirmed results without binary staging or dispatch', async () => {
+  const h = await harness()
+  const s = await h.service()
+  const input = { ...metadata(), operation: 'uploadInline', tokenType: 'Bearer',
+    attachment: { projectId }, contentBase64: Buffer.from('abc').toString('base64') }
+  const results = await Promise.allSettled([s.uploads.handle(input, s.ctx.owner, s.token),
+    s.uploads.handle(input, s.ctx.owner, s.token)])
+  const first = results.find(result => result.status === 'fulfilled').value
+  assert.equal(first.statusCode, 200)
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+  assert.deepEqual(await s.uploads.handle(input, s.ctx.owner, s.token), first)
+  h.documents.get(first.data.document.ID).name = 'Original name'
+  const next = { ...input, submissionId: randomUUID(), fileName: 'update.png', attachment: {
+    projectId, documentId: first.data.document.ID, expectedVersionId: first.data.document.currentVersionID
+  } }
+  const version = await s.uploads.handle(next, s.ctx.owner, s.token)
+  assert.equal(version.data.document.ID, first.data.document.ID)
+  assert.notEqual(version.data.document.currentVersionID, first.data.document.currentVersionID)
+  assert.equal(version.data.document.name, 'Original name')
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU', 'upload', 'DOCV'])
+  assert.equal(h.blobs.size, 0)
+  assert.equal(h.dispatches.length, 0)
+  assert.equal((await s.uploads.submissionStatus(version.data.uploadId)).phase, 'attached')
+  await assert.rejects(s.uploads.handle({ ...input, contentBase64: Buffer.from('xyz').toString('base64') }, s.ctx.owner, s.token),
+    { code: 'UPLOAD_SUBMISSION_CONFLICT' })
+})
+
+test('Database staged and inline completion uses claim revisions without redundant journal or target rereads', async () => {
+  for (const inline of [false, true]) {
+    const h = await harness()
+    const s = await h.service()
+    let lastPost
+    h.hooks.rest = async () => { lastPost = h.calls.length }
+    let previous
+    for (const version of [false, true]) {
+      const input = { ...metadata(), attachment: { projectId,
+        ...(version ? { documentId: previous.ID, expectedVersionId: previous.currentVersionID } : {}) } }
+      const result = inline
+        ? (await s.uploads.handle({ ...input, operation: 'uploadInline', tokenType: 'Bearer',
+            contentBase64: Buffer.from('abc').toString('base64') }, s.ctx.owner, s.token)).data
+        : await s.uploads.runWorker((await h.queue(await h.prepare(s, input))).worker)
+      const reads = h.calls.slice(lastPost).filter(call => ['find', 'findOne'].includes(call.method))
+      assert.equal(reads.filter(call => call.name === COLLECTIONS.operations).length, 1)
+      assert.equal(reads.filter(call => call.name === COLLECTIONS.targets).length, version ? 1 : 0)
+      previous = result.document
+      assert.equal((await s.uploads.submissionStatus(inline ? result.uploadId
+        : (await s.repository.findIntent(s.ctx.owner, { submissionId: input.submissionId })).key)).phase, 'attached')
+    }
+    assert.deepEqual(h.providerWrites, ['upload', 'DOCU', 'upload', 'DOCV'])
+  }
+})
+
+test('Database completion keeps a DOCV target replaced after the provider write locked to its new operation', async () => {
+  const h = await harness()
+  const first = await h.attach()
+  const s = first
+  const other = randomUUID()
+  h.hooks.rest = async (method, path) => {
+    if (path !== 'DOCV') return
+    const target = await s.repository.read('targets', first.attached.ID)
+    await s.repository.compareAndSwap('targets', first.attached.ID, target.revision,
+      { ...target.value, operationId: other, state: 'writing' })
+  }
+  const next = await h.queue(await h.prepare(s, { ...metadata(), attachment: {
+    projectId, documentId: first.attached.ID, expectedVersionId: first.attached.currentVersionID
+  } }))
+  await assert.rejects(s.uploads.runWorker(next.worker), { code: 'VERSION_OUTCOME_UNKNOWN' })
+  assert.equal((await s.repository.read('targets', first.attached.ID)).value.operationId, other)
+  assert.equal((await s.repository.read('targets', first.attached.ID)).value.state, 'writing')
+  assert.equal((await s.uploads.runWorker(next.worker)).claimed, false)
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU', 'upload', 'DOCV'])
+})
+
+test('Database inline response loss retains journal reconciliation without another provider POST', async () => {
+  for (const phase of ['operation', 'tracking']) {
+    const h = await harness()
+    const s = await h.service()
+    const input = { ...metadata(), operation: 'uploadInline', tokenType: 'Bearer',
+      attachment: { projectId }, contentBase64: Buffer.from('abc').toString('base64') }
+    h.hooks.afterUpdate = async (name, record) => {
+      if (phase === 'operation' ? name !== COLLECTIONS.operations || record.value.state !== 'completed'
+        : name !== COLLECTIONS.intents || record.value.phase !== 'attached') return
+      delete h.hooks.afterUpdate
+      throw new TypeError('Inline completion acknowledgement lost')
+    }
+    await assert.rejects(s.uploads.handle(input, s.ctx.owner, s.token), { code: 'VERSION_OUTCOME_UNKNOWN' })
+    if (phase === 'operation') {
+      await assert.rejects(s.uploads.handle(input, s.ctx.owner, s.token), { reconciliationRequired: true })
+      assert.equal((await s.versioning.handle({
+        operation: 'getVersionOperation', tokenType: 'Bearer', operationId: input.submissionId
+      })).state, 'completed')
+    }
+    assert.equal((await s.uploads.handle(input, s.ctx.owner, s.token)).statusCode, 200)
+    assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+    assert.equal(h.dispatches.length, 0)
+  }
+})
+
+test('Database inline admission honors active-job quotas and authority fences before a transfer', async () => {
+  const h = await harness()
+  const s = await h.service()
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  h.hooks.upload = async () => {
+    entered.resolve()
+    await release.promise
+    return new Response(JSON.stringify({ data: { handle: 'inline-handle' } }))
+  }
+  const input = { ...metadata(), operation: 'uploadInline', tokenType: 'Bearer',
+    attachment: { projectId }, contentBase64: Buffer.from('abc').toString('base64') }
+  const running = s.uploads.handle(input, s.ctx.owner, s.token)
+  await entered.promise
+  try {
+    await assert.rejects(s.uploads.handle({ ...input, submissionId: randomUUID() }, s.ctx.owner, s.token),
+      { code: 'TENANT_UPLOAD_BUSY' })
+  } finally { release.resolve() }
+  await running
+  h.suspend()
+  await assert.rejects(s.uploads.handle({ ...input, submissionId: randomUUID() }, s.ctx.owner, s.token),
+    { code: 'TENANT_CONNECTION_SUSPENDED' })
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+  assert.equal(h.blobs.size, 0)
+})
+
+test('healthy Database status polling reads scoped records without performing metadata updates', async () => {
+  const h = await harness()
+  const s = await h.queue()
+  const before = h.calls.length
+  for (let index = 0; index < 3; index++) {
+    assert.equal((await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.worker.jobId }, s.ctx.owner)).data.state, 'queued')
+  }
+  assert.equal(h.calls.slice(before).filter(call => !['find', 'findOne'].includes(call.method)).length, 0)
+  await s.uploads.runWorker(s.worker)
+  const completed = h.calls.length
+  assert.equal((await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.worker.jobId }, s.ctx.owner)).data.state, 'completed')
+  assert.equal(h.calls.slice(completed).filter(call => !['find', 'findOne'].includes(call.method)).length, 0)
+});
+
+test('one Database worker transfers and attaches DOCU/DOCV, and polling never reports transfer-only completion', async () => {
+  const h = await harness()
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  h.hooks.beforeUpdate = async (name, record) => {
+    if (name !== COLLECTIONS.intents || record.value.phase !== 'attached') return
+    entered.resolve()
+    await release.promise
+  }
+  const input = { ...metadata(), attachment: { projectId } }
+  const s = await h.queue(await h.prepare(await h.service(), input))
+  const running = s.uploads.runWorker(s.worker)
+  await entered.promise
+  try {
+    assert.equal((await s.repository.read('operations', s.input.submissionId, { owner: s.ctx.owner })).value.state, 'completed')
+    const pending = await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+    assert.equal(pending.data.state, 'uploading')
+    assert.equal(pending.data.handle, undefined)
+    assert.equal((await s.uploads.runWorker(s.worker)).claimed, false)
+    assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+  } finally { release.resolve() }
+  const first = await running
+  const poll = await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+  assert.equal(poll.data.state, 'completed')
+  assert.deepEqual(poll.data.document, first.document)
+  assert.equal((await s.uploads.submissionStatus(s.prepared.data.uploadId)).phase, 'attached')
+  await assert.rejects(h.prepare(s, { ...input, attachment: { projectId: 'f'.repeat(32) } }), { code: 'UPLOAD_SUBMISSION_CONFLICT' })
+  delete h.hooks.beforeUpdate
+  const next = await h.queue(await h.prepare(s, { ...metadata(), attachment: {
+    projectId, documentId: first.document.ID, expectedVersionId: first.document.currentVersionID
+  } }))
+  const version = await next.uploads.runWorker(next.worker)
+  assert.equal(version.document.ID, first.document.ID)
+  assert.notEqual(version.document.currentVersionID, first.document.currentVersionID)
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU', 'upload', 'DOCV'])
+})
+
+test('an uncertain worker attachment is durable and duplicate workers cannot repeat the document POST', async () => {
+  const h = await harness()
+  h.hooks.rest = async () => { throw new TypeError('Provider response lost') }
+  const s = await h.queue(await h.prepare(await h.service(), { ...metadata(), attachment: { projectId } }))
+  await assert.rejects(s.uploads.runWorker(s.worker), { code: 'VERSION_OUTCOME_UNKNOWN' })
+  const poll = await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+  assert.equal(poll.data.state, 'outcomeUnknown')
+  assert.equal(poll.data.error.reconciliationRequired, true)
+  assert.equal(poll.data.handle, undefined)
+  assert.equal((await s.uploads.runWorker(s.worker)).claimed, false)
+  assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+})
+
+test('worker polling requires tracking as well as the completed journal after a lost acknowledgement', async () => {
+  for (const phase of ['operation', 'tracking']) {
+    const h = await harness()
+    h.hooks.afterUpdate = async (name, record) => {
+      if (phase === 'operation' ? name !== COLLECTIONS.operations || record.value.state !== 'completed'
+        : name !== COLLECTIONS.intents || record.value.phase !== 'attached') return
+      delete h.hooks.afterUpdate
+      throw new TypeError('Completion acknowledgement lost')
+    }
+    const s = await h.queue(await h.prepare(await h.service(), { ...metadata(), attachment: { projectId } }))
+    await assert.rejects(s.uploads.runWorker(s.worker), { code: 'VERSION_OUTCOME_UNKNOWN' })
+    if (phase === 'operation') {
+      const uncertain = await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+      assert.equal(uncertain.data.state, 'outcomeUnknown')
+      assert.equal((await s.versioning.handle({
+        operation: 'getVersionOperation', tokenType: 'Bearer', operationId: s.input.submissionId
+      })).state, 'completed')
+    }
+    const poll = await s.uploads.handle({ operation: 'getUploadStatus', jobId: s.finished.data.jobId }, s.ctx.owner)
+    assert.equal(poll.data.state, 'completed')
+    assert.ok(poll.data.document.ID)
+    assert.equal(poll.data.error, undefined)
+    assert.equal((await s.uploads.runWorker(s.worker)).claimed, false)
+    assert.deepEqual(h.providerWrites, ['upload', 'DOCU'])
+  }
+})
+
 test('Database tenant entrypoints require explicit scoped injection and an existing authority record; no Files fallback', async () => {
   const h = await harness()
   const s = await h.service(context(), { authority: false })
@@ -230,7 +445,7 @@ test('confirmed version journal repairs attachment tracking after a crash withou
   }
   await assert.rejects(s.versioning.handle(request), { code: 'VERSION_OUTCOME_UNKNOWN' })
   const operation = await s.repository.read('operations', s.input.submissionId, { owner: s.ctx.owner })
-  assert.equal(operation.value.state, 'confirmed')
+  assert.equal(operation.value.state, 'completed')
   const restarted = await h.service(s.ctx)
   assert.equal((await restarted.versioning.handle({
     operation: 'getVersionOperation', tokenType: 'Bearer', operationId: s.input.submissionId
@@ -274,6 +489,29 @@ test('competing Database DOCV operations share one target claim and uncertain pr
   })).canAddVersion, false)
   await assert.rejects(next.versioning.handle(uncertain), { code: 'VERSION_OUTCOME_UNKNOWN' })
   assert.equal(h.providerWrites.filter(path => path === 'DOCV').length, 2)
+})
+
+test('configured Database reservations atomically allow three jobs per user and six per connection, then release capacity', async () => {
+  const h = await harness()
+  const selected = { ...config, upload: { ...config.upload, maxConcurrentPerUser: 3, maxConcurrentPerTenant: 6 } }
+  const firstUser = await h.service(context(), { selected })
+  const prepared = []
+  for (let index = 0; index < 4; index++) prepared.push(await h.prepare(firstUser))
+  const results = await Promise.allSettled(prepared.map(s => h.queue(s)))
+  const admitted = results.filter(result => result.status === 'fulfilled')
+  assert.equal(admitted.length, 3)
+  assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason.code), ['TENANT_UPLOAD_BUSY'])
+  const secondUser = await h.service(context(1, 'b'.repeat(64)), { selected })
+  const secondPrepared = []
+  for (let index = 0; index < 3; index++) secondPrepared.push(await h.prepare(secondUser))
+  await Promise.all(secondPrepared.map(s => h.queue(s)))
+  const thirdUser = await h.service(context(1, 'f'.repeat(64)), { selected })
+  await assert.rejects(h.queue(await h.prepare(thirdUser)), { code: 'TENANT_UPLOAD_BUSY' })
+  assert.equal(h.dispatches.length, 6)
+  const first = admitted[0].value
+  await first.uploads.runWorker(h.dispatches.find(worker => worker.uploadId === first.prepared.data.uploadId))
+  await h.queue(await h.prepare(thirdUser))
+  assert.equal(h.dispatches.length, 7)
 })
 
 test('Database admission keeps user/connection quotas, owner isolation and fences without dropping in-flight checkpoints', async () => {

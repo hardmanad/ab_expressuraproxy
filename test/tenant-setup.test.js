@@ -174,6 +174,59 @@ test('malformed sessions cannot establish an authenticated administrator', async
   }
 })
 
+test('customer and session reads overlap after IMS verification and both must finish before setup succeeds', async () => {
+  for (const first of ['customer', 'session']) {
+    const customerRead = Promise.withResolvers()
+    const sessionRead = Promise.withResolvers()
+    const h = harness([
+      ...setupIdentityResponses().slice(0, 2),
+      () => customerRead.promise, () => sessionRead.promise
+    ])
+    let completed = false
+    const pending = h.action(params(setup)).then(result => { completed = true; return result })
+    try {
+      await new Promise(setImmediate)
+      assert.equal(h.calls.length, 4)
+      assert.deepEqual(h.calls.slice(0, 2).map(call => new URL(call.url).pathname),
+        ['/ims/validate_token/v1', '/ims/userinfo/v2'])
+      if (first === 'customer') customerRead.resolve(json({ data: [{ ID: customerId, imsOrgID: B }] }))
+      else sessionRead.resolve(json({ data: session }))
+      await new Promise(setImmediate)
+      assert.equal(completed, false)
+    } finally {
+      customerRead.resolve(json({ data: [{ ID: customerId, imsOrgID: B }] }))
+      sessionRead.resolve(json({ data: session }))
+    }
+    assert.equal((await pending).statusCode, 200)
+  }
+})
+
+test('parallel read failures are drained and keep customer-first diagnostics even when the session fails first', async () => {
+  const customerRead = Promise.withResolvers()
+  const sessionRead = Promise.withResolvers()
+  const h = harness([
+    ...setupIdentityResponses().slice(0, 2),
+    () => customerRead.promise, () => sessionRead.promise
+  ])
+  let completed = false
+  const pending = h.action(params(setup)).then(result => { completed = true; return result })
+  try {
+    await new Promise(setImmediate)
+    assert.equal(h.calls.length, 4)
+    sessionRead.resolve(json({}, 403))
+    await new Promise(setImmediate)
+    assert.equal(completed, false)
+  } finally {
+    customerRead.resolve(json({}, 503))
+    sessionRead.resolve(json({}, 403))
+  }
+  const result = await pending
+  assert.equal(result.body.error.code, 'WORKFRONT_UNAVAILABLE')
+  assert.equal(result.body.error.setupStage, 'current-customer lookup')
+  assert.equal(result.body.error.upstreamStatus, 503)
+  assert.equal(result.body.error.reconciliationRequired, false)
+})
+
 test('successful session access without administrator authority cannot pass setup', async () => {
   const h = harness([...setupIdentityResponses(), json({ data: { ...session, isAdmin: false } })])
   assert.equal((await h.action(params(setup))).body.error.code, 'WORKFRONT_ADMIN_REQUIRED')
@@ -292,10 +345,11 @@ test('currentCustomer requires one canonical customer and organization and does 
     [{ ID: customerId }], [{ ID: customerId, imsOrgID: 'invalid' }]]) {
     const responses = setupIdentityResponses()
     responses[2] = json({ data })
+    responses.push(json({ data: session }))
     const h = harness(responses)
     const result = await h.action(params(setup))
     assert.equal(result.body.error.code, 'WORKFRONT_SETUP_RESPONSE_INVALID')
-    assert.equal(h.calls.length, 3)
+    assert.equal(h.calls.length, 4)
   }
   const h = harness([...setupIdentityResponses(), json({ data: session })])
   assert.equal((await h.action(params(setup, { 'x-gw-ims-org-id': A }))).body.data.organizationId, B)
@@ -310,11 +364,12 @@ test('currentCustomer denial, redirects, malformed JSON and outages stop setup w
   ]) {
     const responses = setupIdentityResponses()
     responses[2] = response
+    responses.push(json({ data: session }))
     const h = harness(responses)
     const result = await h.action(params(setup))
     assert.equal(result.body.error.code, code)
     assert.equal(result.body.error.reconciliationRequired, false)
-    assert.equal(h.calls.length, 3)
+    assert.equal(h.calls.length, 4)
   }
 })
 
@@ -343,7 +398,7 @@ test('setup failures identify the exact Workfront read and upstream status witho
       if (status !== undefined) assert.ok(result.body.error.message.includes(`HTTP ${status}`))
       assert.equal(result.body.error.upstreamStatus, status)
       assert.equal(result.body.error.reconciliationRequired, false)
-      assert.equal(h.calls.length, index + 1)
+      assert.equal(h.calls.length, 4)
       assert.ok(h.logs.some(line => line.includes(`"setupStage":"${stage}"`)))
       for (const secret of [token(), 'Private provider details', 'Private network details']) {
         assert.ok(!JSON.stringify(result).includes(secret))
@@ -394,10 +449,49 @@ test('registration reauthenticates administrator access and derives all stored b
   assert.ok(!JSON.stringify(result).includes(session.sessionID))
 })
 
+test('one panel-only organization action requires admin and completes enrollment and subscriptions before returning a connection', async () => {
+  for (const outcome of ['success', 'ordinary-user', 'partial']) {
+    const writes = []
+    const h = harness([...setupIdentityResponses(), json({ data: {
+      ...session, isAdmin: outcome !== 'ordinary-user'
+    } })], config, {
+      tenantRegistry: {
+        beginConnection: async () => { writes.push('reserve'); return { ...registered, state: 'pending' } },
+        activateConnection: async () => { writes.push('activate'); return registered }
+      },
+      initializeDatabaseEnrollment: async () => { writes.push('enroll') },
+      subscriptionStore: {},
+      subscriptionKey: 'ab'.repeat(32),
+      provisionSubscriptions: async (configuration, connection, sessionId) => {
+        writes.push('provision')
+        assert.equal(configuration.ownerNamespace, config.ownerNamespace)
+        assert.equal(connection.connectionId, registered.connectionId)
+        assert.equal(sessionId, session.sessionID)
+        if (outcome === 'partial') throw new ProxyError(409, 'SUBSCRIPTION_OUTCOME_UNKNOWN', 'Reconcile setup.')
+      }
+    })
+    const result = await h.action(params({ operation: 'connectTenantOrganization', host: setup.host }))
+    if (outcome === 'ordinary-user') {
+      assert.equal(result.body.error.code, 'WORKFRONT_ADMIN_REQUIRED')
+      assert.deepEqual(writes, [])
+    } else {
+      assert.deepEqual(writes, ['reserve', 'enroll', 'activate', 'provision'])
+      if (outcome === 'partial') {
+        assert.equal(result.body.error.code, 'SUBSCRIPTION_OUTCOME_UNKNOWN')
+        assert.equal(result.body.data, undefined)
+      } else {
+        assert.equal(result.statusCode, 200)
+        assert.equal(result.body.data.connectionId, registered.connectionId)
+        assert.ok(!JSON.stringify(result).includes(session.sessionID))
+      }
+    }
+  }
+})
+
 test('ordinary users connect only to matching registered bindings, without admin grants or writes', async () => {
   const body = { operation: 'connectTenant', host: setup.host }
   for (const [connection, code] of [
-    [registered, undefined], [null, 'TENANT_NOT_CONFIGURED'],
+    [registered, undefined], [null, 'TENANT_SETUP_ADMIN_REQUIRED'],
     [{ ...registered, host: 'different.my.workfront.com' }, 'TENANT_CONNECTION_MISMATCH'],
     [{ ...registered, customerId: 'd'.repeat(32) }, 'TENANT_CONNECTION_MISMATCH'],
     [{ ...registered, state: 'suspended' }, 'TENANT_CONNECTION_INVALID']

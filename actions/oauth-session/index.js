@@ -49,12 +49,13 @@ function checkRequest (params, config, headers) {
     resume: ['operation', 'sessionId'],
     disconnect: ['operation', 'sessionId'],
     exchangeTenant: ['operation', 'host', 'code', 'codeVerifier', 'redirectUri'],
+    setupTenant: ['operation', 'host', 'code', 'codeVerifier', 'redirectUri'],
     resumeTenant: ['operation', 'host', 'sessionId'],
     disconnectTenant: ['operation', 'host', 'sessionId']
   }
   if (typeof input.operation !== 'string' || !Object.hasOwn(fields, input.operation) ||
       Object.keys(input).some(key => !fields[input.operation].includes(key)) ||
-      (['exchange', 'exchangeTenant'].includes(input.operation)
+      (['exchange', 'exchangeTenant', 'setupTenant'].includes(input.operation)
         ? typeof input.code !== 'string' || !/^[^\s\u0000-\u001f\u007f]{1,4096}$/.test(input.code) ||
           typeof input.codeVerifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier) || !REDIRECTS.has(input.redirectUri)
         : typeof input.sessionId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.sessionId))) {
@@ -72,7 +73,7 @@ function checkRequest (params, config, headers) {
 
 function createAction (config, dependencies = {}) {
   const service = createService(config, dependencies)
-  const logger = dependencies.logger ?? createLogger('expressuraproxy/oauth-session', { level: 'info' })
+  const logger = dependencies.logger ?? createLogger('expressuraproxy/oauth-session', { level: 'debug' })
   return async params => {
     const requestId = randomUUID()
     const started = Date.now()
@@ -93,7 +94,7 @@ function createAction (config, dependencies = {}) {
         : new ProxyError(503, 'SESSION_UNAVAILABLE', 'The session operation could not be confirmed. Start a new sign-in.')
       statusCode = error.status
       body = { requestId, error: {
-        code: error.code, message: error.message, retryable: false, reconciliationRequired: false
+        code: error.code, message: error.message, retryable: false, reconciliationRequired: error.reconciliationRequired === true
       } }
     }
     const responseHeaders = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache', Vary: 'Origin' }
@@ -110,4 +111,8 @@ function createAction (config, dependencies = {}) {
 
 exports.validateConfig = validateConfig
 exports.createAction = createAction
-exports.main = params => createAction(require('./config.json'))(params)
+exports.main = params => {
+  const config = require('./config.json')
+  const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config.tenantSetup ?? config)
+  return createAction(config, { databaseSession })(clean)
+}

@@ -2,6 +2,7 @@ const { ProxyError } = require('../approval-proxy/validation')
 const { TenantUploadStore } = require('../workfront-proxy/tenant-storage')
 const { TenantRegistry } = require('../tenant-registry')
 const { withDatabase } = require('./connection')
+const { time } = require('../timing')
 
 const IMS_FIELDS = ['__ims_oauth_s2s', '__ims_env']
 const ALIASES = ['ADOBE_S2S_CLIENT_ID', 'ADOBE_S2S_CLIENT_SECRET', 'ADOBE_S2S_SCOPES', 'IMS_ORG_ID']
@@ -60,7 +61,7 @@ async function withSelectedStore (config, context, dependencies, callback) {
 }
 
 async function withSelectedRepository (config, context, dependencies, callback) {
-  const selected = await selection(config, context, dependencies)
+  const selected = await time('storage.select', () => selection(config, context, dependencies))
   if (!selected.marker) return callback(null, selected)
   const session = dependencies.databaseSession
   if (typeof session !== 'function') {

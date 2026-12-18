@@ -39,6 +39,31 @@ test('build configuration coordinates OAuth clients, organization and ownership 
   assert.deepEqual(result['publisher-admin'], { enabled: false, users: [], origins: [] })
 })
 
+test('upload concurrency has tunable shared defaults and rejects invalid or inconsistent limits', () => {
+  const prepare = changes => prepareConfiguration({ ...environment, ...changes })['workfront-proxy'].upload
+  const defaults = prepare({})
+  assert.equal(defaults.maxConcurrentPerUser, 3)
+  assert.equal(defaults.maxConcurrentPerTenant, 6)
+  const tuned = prepare({ WORKFRONT_UPLOAD_CONCURRENCY_PER_USER: '2', WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT: '4' })
+  assert.equal(tuned.maxConcurrentPerUser, 2)
+  assert.equal(tuned.maxConcurrentPerTenant, 4)
+  for (const changes of [
+    { WORKFRONT_UPLOAD_CONCURRENCY_PER_USER: '0' }, { WORKFRONT_UPLOAD_CONCURRENCY_PER_USER: '3.5' },
+    { WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT: '2' }, { WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT: '51' },
+    { WORKFRONT_UPLOAD_CONCURRENCY_PER_USER: 'invalid' }, { WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT: '' }
+  ]) assert.throws(() => prepare(changes), { code: 'CONFIGURATION_ERROR' })
+})
+
+test('remembered organization setup receives the same bound workspace configuration without exposing publisher credentials', () => {
+  const result = prepareConfiguration({ ...environment, SERVICE_MODE: 'multiTenant' })
+  const setup = result['oauth-session'].tenantSetup
+  assert.deepEqual(setup, result['workfront-proxy'])
+  assert.equal(setup.ownerNamespace, result['oauth-session'].ownerNamespace)
+  assert.ok(setup.tenantIdentity.clientIds.includes(result['oauth-session'].clientId))
+  assert.equal(setup.database, result.database)
+  assert.equal(prepareConfiguration(environment)['oauth-session'].tenantSetup, undefined)
+})
+
 test('publisher UI uses the selected namespace direct Runtime URL without rewriting unrelated actions or bundling credentials', () => {
   const urls = {
     api: 'https://stage.adobeio-static.net/api/v1/web/publisher-admin/api',

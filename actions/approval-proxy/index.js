@@ -4,6 +4,8 @@ const { validateInvocation } = require('./authentication')
 const { readBody } = require('./transport')
 const { tenantToken, assertTenantOperation } = require('../tenancy')
 const { resolveWorkfrontTenant } = require('../workfront-proxy/tenant-setup')
+const { time, withTimingContext, setTimingContext } = require('../timing')
+const { withStorageCapabilityCache } = require('../workfront-proxy/storage')
 const {
   ProxyError, MAX_REQUEST_BYTES,
   validateConfig, allowedOrigin, validateInput, validateStage, validateTrigger, identifier, serviceMode
@@ -292,9 +294,10 @@ function httpError (status, data, operation, write) {
 function createAction (config, dependencies = {}) {
   const fetch = dependencies.fetch ?? globalThis.fetch
   const validateIMS = dependencies.validateIMS ?? validateInvocation
-  const logger = dependencies.logger ?? createLogger('expressuraproxy/approval-proxy', { level: 'info' })
-  return async function main (params) {
+  const logger = dependencies.logger ?? createLogger('expressuraproxy/approval-proxy', { level: 'debug' })
+  return params => withStorageCapabilityCache(() => withTimingContext({ action: 'approval-proxy' }, () => time('action.total', async () => {
     const requestId = randomUUID()
+    setTimingContext({ requestId })
     const started = Date.now()
     const origin = headersOf(params).origin
     let input
@@ -306,7 +309,8 @@ function createAction (config, dependencies = {}) {
     let trackingClaimed = false
     let trackingFinalized = false
     try {
-      input = checkRequest(params, config)
+      input = await time('request.validate', () => checkRequest(params, config))
+      setTimingContext({ requestId, ...input })
       if (!input) {
         result = response(200, { requestId, data: { preflight: true } }, origin, config)
         logResult(logger, input, requestId, started, result)
@@ -315,17 +319,17 @@ function createAction (config, dependencies = {}) {
       if (serviceMode(config) === 'multiTenant') {
         const headers = headersOf(params)
         tenantToken(headers)
-        const identity = require('../workfront-proxy').createIdentityServices(headers, config, fetch, requestId)
-        const context = await resolveWorkfrontTenant(headers, config, dependencies, identity)
+        const context = dependencies.verifiedTenantContext ?? await resolveWorkfrontTenant(headers, config, dependencies,
+          require('../workfront-proxy').createIdentityServices(headers, config, fetch, requestId))
         if (input.operation === 'createApproval' && require('../tenant-readiness').enabled(config)) {
           if (!dependencies.tenantUploads) {
             await require('../database/routing').submissionReadiness(config, context, dependencies)
             return await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch },
-              uploads => createAction(config, { ...dependencies, tenantUploads: uploads })(params))
+              uploads => createAction(config, { ...dependencies, tenantUploads: uploads, verifiedTenantContext: context })(params))
           }
           tracking = dependencies.tenantUploads ??
             require('../workfront-proxy/tenant-uploads').createTenantUploadService(config, context, { ...dependencies, fetch })
-          await tracking.authorize()
+          await tracking.assertActiveConnection()
         } else {
           assertTenantOperation(input, 'approval')
         }
@@ -335,6 +339,9 @@ function createAction (config, dependencies = {}) {
       }
       const token = headersOf(params)['x-workfront-access-token']
       async function request (route, method = 'GET', body) {
+        return time('approval.connector', () => connectorRequest(route, method, body), { method })
+      }
+      async function connectorRequest (route, method, body) {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), config.timeout)
         try {
@@ -474,7 +481,7 @@ function createAction (config, dependencies = {}) {
     }
     logResult(logger, input, requestId, started, result)
     return redact(result, params)
-  }
+  })))
 }
 
 exports.main = params => {

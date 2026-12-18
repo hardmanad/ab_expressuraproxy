@@ -1,7 +1,9 @@
 const { ProxyError } = require('./validation')
 const { createIndividualPrincipalVerifier } = require('../tenant-identity')
-const { ORGANIZATION, connectionIsValid } = require('../tenant-registry')
+const { ORGANIZATION, connectionIsValid, createTenantRegistry } = require('../tenant-registry')
+const { TenantSubscriptionStore, provisionSubscriptions } = require('../tenant-subscriptions')
 const { resolveTenantContext, findTenantConnection } = require('../tenancy')
+const { time } = require('../timing')
 
 const ID = /^[a-fA-F0-9]{32}$/
 const validId = value => typeof value === 'string' && ID.test(value)
@@ -28,14 +30,23 @@ async function verifyWorkfrontIdentity (headers, host, config, services, require
   if (!verify) {
     throw new ProxyError(503, 'TENANT_SERVICES_UNAVAILABLE', 'Individual Adobe identity verification is not configured.')
   }
-  const { subject } = await verify(headers)
-  const customers = await setupRead('current-customer lookup', () => services.readCurrentCustomer(host))
+  const { subject } = await time('identity.individual', () => verify(headers))
+  // Drain both reads while retaining customer-first validation and error ordering.
+  const [customerRead, sessionRead] = await Promise.allSettled([
+    time('identity.workfront-customer',
+      () => setupRead('current-customer lookup', () => services.readCurrentCustomer(host))),
+    time('identity.workfront-session',
+      () => setupRead('authenticated-session lookup', () => services.readWorkfrontSession(host)))
+  ])
+  if (customerRead.status === 'rejected') throw customerRead.reason
+  const customers = customerRead.value
   if (!Array.isArray(customers) || customers.length !== 1 || !record(customers[0]) ||
       !validId(customers[0].ID) || typeof customers[0].imsOrgID !== 'string' ||
       !ORGANIZATION.test(customers[0].imsOrgID)) throw invalid()
   const currentCustomer = customers[0]
   const organizationId = currentCustomer.imsOrgID
-  const session = await setupRead('authenticated-session lookup', () => services.readWorkfrontSession(host))
+  if (sessionRead.status === 'rejected') throw sessionRead.reason
+  const session = sessionRead.value
   if (!record(session) || !validId(session.userID) || !validId(session.customerID) ||
       typeof session.isAdmin !== 'boolean') throw invalid()
   if (session.customerID !== currentCustomer.ID) {
@@ -44,7 +55,7 @@ async function verifyWorkfrontIdentity (headers, host, config, services, require
   if (requireAdmin && !session.isAdmin) {
     throw new ProxyError(403, 'WORKFRONT_ADMIN_REQUIRED', 'A Workfront system administrator must perform organization setup.')
   }
-  return { subject, organizationId, customerId: currentCustomer.ID.toLowerCase(), host }
+  return { subject, organizationId, customerId: currentCustomer.ID.toLowerCase(), host, isAdmin: session.isAdmin }
 }
 
 async function checkTenantSetup (headers, host, config, services) {
@@ -58,6 +69,9 @@ async function checkTenantSetup (headers, host, config, services) {
 
 function assertRegisteredBinding (connection, binding) {
   if (!connection) {
+    if (binding.isAdmin === false) {
+      throw new ProxyError(403, 'TENANT_SETUP_ADMIN_REQUIRED', 'Your organization is not connected. Contact a Workfront system administrator to connect it.')
+    }
     throw new ProxyError(409, 'TENANT_NOT_CONFIGURED', 'A Workfront system administrator must register this instance first.')
   }
   if (!connectionIsValid(connection, binding.organizationId) || connection.state !== 'active') {
@@ -76,9 +90,9 @@ async function resolveWorkfrontTenant (headers, config, dependencies, identity, 
   let connection
   const context = await resolveTenantContext(headers, config, {
     verifyTenantPrincipal: async () => {
-      await identity.verifyIndividual()
+      await time('identity.individual', () => identity.verifyIndividual())
       const organizationId = headers['x-gw-ims-org-id']
-      connection = await findTenantConnection(organizationId, config, dependencies)
+      connection = await time('tenant.connection', () => findTenantConnection(organizationId, config, dependencies))
       assertRegisteredBinding(connection, {
         organizationId, customerId: connection?.customerId, host: connection?.host
       })
@@ -91,4 +105,30 @@ async function resolveWorkfrontTenant (headers, config, dependencies, identity, 
   return requireIdentity ? Object.freeze({ ...context, connection }) : context
 }
 
-module.exports = { checkTenantSetup, verifyWorkfrontIdentity, assertRegisteredBinding, resolveWorkfrontTenant }
+async function registerWorkfrontConnection (config, binding, dependencies) {
+  const registry = dependencies.tenantRegistry ?? await createTenantRegistry(config, {
+    files: dependencies.registryFiles, fetch: dependencies.registryFetch
+  })
+  const reserved = await registry.beginConnection({
+    organizationId: binding.organizationId, customerId: binding.customerId, host: binding.host
+  })
+  if (reserved.state === 'pending') {
+    await (dependencies.initializeDatabaseEnrollment ?? require('../database/enrollment').initializeDatabaseEnrollment)(
+      config, reserved, { ...dependencies, registry })
+  }
+  return registry.activateConnection(binding.organizationId, reserved.connectionId)
+}
+
+async function provisionWorkfrontConnection (config, connection, sessionId, key, dependencies, mode = 'provision') {
+  const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ??
+    await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
+  const store = dependencies.subscriptionStore ?? new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
+  return (dependencies.provisionSubscriptions ?? provisionSubscriptions)(config, connection, sessionId, {
+    store, key, fetch: dependencies.fetch ?? globalThis.fetch
+  }, mode)
+}
+
+module.exports = {
+  checkTenantSetup, verifyWorkfrontIdentity, assertRegisteredBinding, resolveWorkfrontTenant,
+  registerWorkfrontConnection, provisionWorkfrontConnection
+}

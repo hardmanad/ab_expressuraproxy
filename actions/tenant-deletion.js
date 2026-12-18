@@ -8,20 +8,53 @@ const { drainSessionPage } = require('./oauth-session/drain')
 const { selection, withSelectedRepository } = require('./database/routing')
 const { eraseDatabasePage, KINDS } = require('./database/erasure')
 const {
-  DeletionStore, eraseFile, receiptBinding, hash, RETENTION_DAYS, EXECUTION_DRAIN_MS
+  DeletionStore, eraseFile, receiptBinding, hash, RETENTION_DAYS, EXECUTION_DRAIN_MS,
+  REMOVAL_WINDOW_MS, sealDeletionGrant
 } = require('./tenant-deletion-storage')
 
 const changed = () => new ProxyError(409, 'OFFBOARDING_SELECTION_CHANGED', 'The exact connection or deletion revision changed. Refresh before explicitly continuing.')
 const mismatch = () => new ProxyError(403, 'TENANT_CONNECTION_MISMATCH', 'The verified Workfront customer does not match this registered connection.')
-const summary = (record, now) => ({
-  jobId: record.jobId, status: record.phase === 'completed' ? 'complete'
-    : record.blockers.length || record.lease ? 'blocked' : 'running',
-  phase: record.phase, blockers: record.lease ? [...new Set([...record.blockers, 'CONTINUATION_IN_PROGRESS'])] : record.blockers ?? [],
-  retryAllowed: record.phase !== 'completed' && (!record.lease || record.lease.startedAt + EXECUTION_DRAIN_MS <= now),
-  message: record.phase === 'completed'
-    ? 'Publisher-held integration data and verified managed subscriptions were removed. Customer documents, approvals and assets were not deleted.'
-    : 'This organization remains disabled. Explicitly continue this same job with fresh administrator authorization. Outstanding or uncertain work prevents final removal.'
-})
+function deletionWaitUntil (record, connection) {
+  const executionStartedAt = record.phase === 'fencing'
+    ? connection?.offboarding?.erasureFencedAt : connection?.offboarding?.createdAt
+  return Math.max(record.lease ? record.lease.startedAt + EXECUTION_DRAIN_MS : 0,
+    record.blockers?.includes('EXECUTIONS_DRAINING') && executionStartedAt ? executionStartedAt + EXECUTION_DRAIN_MS : 0)
+}
+const summary = (record, now, connection) => {
+  const waitUntil = deletionWaitUntil(record, connection)
+  let message = 'Cleanup progress is saved. Continue this same request with fresh administrator authorization to process the next batch.'
+  if (record.phase === 'draining_work' && !record.blockers.length) {
+    message = `Checking existing activity. Session records checked: ${connection.offboarding.sessionDrain?.scanned ?? 0}. Continue removal to process the next batch; no new deletion confirmation is needed.`
+  }
+  if (record.phase === 'removing_remote_subscriptions' && record.remote) {
+    const items = [...record.remote.DOCU, ...record.remote.DOCV]
+    message = `Managed subscriptions removed: ${items.filter(item => item.state === 'removed').length} of ${items.length}. Continue removal to process the next batch.`
+  }
+  if (record.blockers?.length) {
+    message = 'Removal is blocked by the outstanding work listed below. Resolve it, refresh status and explicitly continue the same request.'
+  }
+  if (record.blockers?.length === 1 && record.blockers[0] === 'EXECUTIONS_DRAINING' && waitUntil <= now) {
+    message = 'The execution safety wait has ended. Continue removal to process the next batch.'
+  }
+  if (waitUntil > now) {
+    message = `Removal is waiting for earlier executions to drain until ${new Date(waitUntil).toISOString()} (12-minute safety window). Repeated sign-ins do not shorten this wait. Refresh removal status after that time, then continue the same request.`
+  } else if (record.phase === 'completed') {
+    message = 'Publisher-held integration data and verified managed subscriptions were removed. Customer documents, approvals and assets were not deleted.'
+  }
+  if (record.automation) {
+    message = record.automation.removeBy > now
+      ? "Your organization's add-on account has been deleted. Its stored integration data is scheduled for removal within 24 hours. You can close the add-on; no further sign-in or confirmation is needed."
+      : "Your organization's add-on account remains deleted. Data removal is delayed and requires publisher attention. You do not need to sign in or confirm again."
+  }
+  return {
+    jobId: record.jobId, status: record.phase === 'completed' ? 'complete'
+      : record.blockers.length || record.lease ? 'blocked' : 'running',
+    phase: record.phase, blockers: record.lease ? [...new Set([...record.blockers, 'CONTINUATION_IN_PROGRESS'])] : record.blockers ?? [],
+    retryAllowed: record.phase !== 'completed' && waitUntil <= now,
+    message,
+    ...(record.automation ? { automatic: true, removeBy: new Date(record.automation.removeBy).toISOString() } : {})
+  }
+}
 
 function createTenantDeletionService (config, registry, dependencies = {}) {
   const journal = new DeletionStore(registry)
@@ -75,7 +108,7 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
     const job = saved?.data.phase !== 'completed' ? saved?.data : null
     return { ...base, tenantId: connection.tenantId, connectionId: connection.connectionId,
       revision: revision(selectedState),
-      deletion: { supported: true, consentRequired: !job, job: job ? summary(job, now()) : current?.data.offboarding ? {
+      deletion: { supported: true, consentRequired: !job, job: job ? summary(job, now(), current?.data) : current?.data.offboarding ? {
         jobId: current.data.offboarding.jobId, status: 'blocked', phase: 'draining_work',
         blockers: [], retryAllowed: true,
         message: 'A prior offboarding job exists. Confirm deletion and retention consent to continue this same job.'
@@ -329,13 +362,40 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
     let record = structuredClone(committed.data)
     const persist = async () => { committed = await journal.save(record, committed.etag) }
     // A failed call retains its bounded execution lease and any pre-write intent. Nothing is blindly replayed.
-    record = await step(record, sessionId, persist) ?? record
+    const phase = record.phase
+    const databaseBatch = Boolean(record.automation) && phase === 'removing_database'
+    const stepLimit = databaseBatch ? 100 : 20
+    const budgetMs = databaseBatch ? 45000 : 5000
+    const started = performance.now()
+    for (let count = 0; count < stepLimit; count++) {
+      record = await step(record, sessionId, persist) ?? record
+      if (record.phase !== phase || record.blockers.length || count === stepLimit - 1 || performance.now() - started >= budgetMs) break
+      await persist()
+    }
+    if (record.automation && !['draining_work', 'removing_remote_subscriptions'].includes(record.phase)) {
+      record.automation.grant = null
+    }
     if (record.phase !== 'completed') record.lease = null
     await journal.save(record, committed.etag)
     return context(binding, true)
   }
 
-  return { context, start, continueDeletion }
+  async function schedule (binding, input, sessionId, key) {
+    const state = await selected(binding)
+    if (!state.saved || state.saved.data.phase === 'completed' ||
+        state.saved.data.jobId !== input.jobId || state.saved.data.connection.tenantId !== input.tenantId ||
+        state.saved.data.connection.connectionId !== input.connectionId) throw changed()
+    if (state.saved.data.automation) return context(binding, true)
+    if (revision(state) !== input.revision) throw changed()
+    const record = structuredClone(state.saved.data)
+    const acceptedAt = now()
+    record.automation = { acceptedAt, removeBy: acceptedAt + REMOVAL_WINDOW_MS, grant: null }
+    record.automation.grant = sealDeletionGrant(record, sessionId, key)
+    await journal.save(record, state.saved.etag)
+    return context(binding, true)
+  }
+
+  return { context, start, continueDeletion, schedule }
 }
 
-module.exports = { createTenantDeletionService }
+module.exports = { createTenantDeletionService, deletionSummary: summary, deletionWaitUntil }

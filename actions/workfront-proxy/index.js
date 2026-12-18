@@ -8,10 +8,13 @@ const { createUploadService } = require('./uploads')
 const { serviceMode } = require('../approval-proxy/validation')
 const { verifiedTenantPrincipal, tenantDescriptor, tenantToken, assertTenantOperation, findTenantConnection } = require('../tenancy')
 const { diagnoseSignIn } = require('./diagnostics')
-const { checkTenantSetup, verifyWorkfrontIdentity, assertRegisteredBinding, resolveWorkfrontTenant } = require('./tenant-setup')
+const { checkTenantSetup, verifyWorkfrontIdentity, assertRegisteredBinding, resolveWorkfrontTenant,
+  registerWorkfrontConnection, provisionWorkfrontConnection } = require('./tenant-setup')
 const { createTenantRegistry } = require('../tenant-registry')
 const { createIndividualPrincipalVerifier } = require('../tenant-identity')
 const { TenantSubscriptionStore, provisionSubscriptions, subscriptionHealth, healthNeedsAttention } = require('../tenant-subscriptions')
+const { time, withTimingContext, setTimingContext } = require('../timing')
+const { withStorageCapabilityCache } = require('./storage')
 
 const ALLOWED_HEADERS = ['content-type', 'authorization', 'x-gw-ims-org-id', 'x-workfront-access-token']
 const PLATFORM_FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query', 'OAUTH_TOKEN_ENCRYPTION_KEY'])
@@ -68,7 +71,7 @@ function checkRequest (params, config) {
     checkOrganization(headers, config)
     throw error
   }
-  if (!['diagnoseSignIn', 'listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenant', 'provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions',
+  if (!['diagnoseSignIn', 'listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenantOrganization', 'connectTenant', 'provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions',
     'getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(body.operation)) checkOrganization(headers, config)
   return validateInput(body, config)
 }
@@ -166,6 +169,11 @@ function readOnly (input) {
 }
 
 async function apiRequest (input, token, fetch, timeout, requestId) {
+  return time('workfront.rest', () => performApiRequest(input, token, fetch, timeout, requestId),
+    { method: input.method, resource: input.segments[0] })
+}
+
+async function performApiRequest (input, token, fetch, timeout, requestId) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
   let status
@@ -283,16 +291,18 @@ function createIdentityServices (headers, config, fetch, requestId) {
 function createAction (config, dependencies = {}) {
   const fetch = dependencies.fetch ?? globalThis.fetch
   const validateIMS = dependencies.validateIMS ?? (headers => validateInvocation(headers, fetch))
-  const logger = dependencies.logger ?? createLogger('workfront-proxy', { level: 'info' })
-  return async params => {
+  const logger = dependencies.logger ?? createLogger('workfront-proxy', { level: 'debug' })
+  return params => withStorageCapabilityCache(() => withTimingContext({ action: 'workfront-proxy' }, () => time('action.total', async () => {
     const requestId = randomUUID()
+    setTimingContext({ requestId })
     const started = Date.now()
     const headers = headersOf(params)
     const setupServices = createIdentityServices(headers, config, fetch, requestId)
     let input
     let result
     try {
-      input = checkRequest(params, config)
+      input = await time('request.validate', () => checkRequest(params, config))
+      setTimingContext({ requestId, ...input })
       if (input === null) {
         result = response(200, { requestId }, headers.origin, config)
       } else if (['getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(input.operation)) {
@@ -305,11 +315,19 @@ function createAction (config, dependencies = {}) {
           files: dependencies.registryFiles, fetch: dependencies.registryFetch
         })
         const service = require('../tenant-deletion').createTenantDeletionService(config, registry, { ...dependencies, fetch })
-        const data = input.operation === 'getTenantDeletionContext'
-          ? await service.context(binding, setupServices.session.isAdmin)
-          : input.operation === 'startTenantDeletion'
-            ? await service.start(binding, input)
-            : await service.continueDeletion(binding, input, setupServices.session.sessionID)
+        let data
+        if (!destructive) data = await service.context(binding, setupServices.session.isAdmin)
+        else {
+          const key = dependencies.deletionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY
+          require('../tenant-deletion-storage').deletionKey(key)
+          if (input.operation === 'startTenantDeletion') {
+            const started = await service.start(binding, input)
+            data = await service.schedule(binding, {
+              tenantId: started.tenantId, connectionId: started.connectionId,
+              jobId: started.deletion.job.jobId, revision: started.revision
+            }, setupServices.session.sessionID, key)
+          } else data = await service.schedule(binding, input, setupServices.session.sessionID, key)
+        }
         result = response(200, { requestId, data }, headers.origin, config)
       } else if (input.operation === 'listTenantOrganizations') {
         const principal = await verifiedTenantPrincipal(headers, config, dependencies)
@@ -328,32 +346,24 @@ function createAction (config, dependencies = {}) {
             (input.tenantId !== connection.tenantId || input.connectionId !== connection.connectionId)) {
           throw new ProxyError(409, 'TENANT_CONNECTION_CHANGED', 'The administrator operation does not match the current tenant connection. Refresh the connected account.')
         }
-        const files = dependencies.subscriptionFiles ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
-        const store = new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
-        const data = await provisionSubscriptions(config, connection, setupServices.session?.sessionID, {
-          store, key: dependencies.subscriptionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY, fetch
-        }, input.operation === 'checkTenantSubscriptionHealth' ? 'check' : input.operation === 'repairTenantSubscriptions' ? 'repair' : 'provision')
+        const data = await provisionWorkfrontConnection(config, connection, setupServices.session?.sessionID,
+          dependencies.subscriptionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY, { ...dependencies, fetch },
+          input.operation === 'checkTenantSubscriptionHealth' ? 'check' : input.operation === 'repairTenantSubscriptions' ? 'repair' : 'provision')
         result = response(200, { requestId, data }, headers.origin, config)
-      } else if (['registerTenantConnection', 'connectTenant'].includes(input.operation)) {
-        const registering = input.operation === 'registerTenantConnection'
+      } else if (['registerTenantConnection', 'connectTenantOrganization', 'connectTenant'].includes(input.operation)) {
+        const registering = input.operation !== 'connectTenant'
         const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, registering)
         let connection
         if (registering) {
-          const registry = dependencies.tenantRegistry ?? await createTenantRegistry(config, {
-            files: dependencies.registryFiles, fetch: dependencies.registryFetch
-          })
-          const reserved = await registry.beginConnection({
-            organizationId: binding.organizationId, customerId: binding.customerId, host: binding.host
-          })
-          if (reserved.state === 'pending') {
-            await (dependencies.initializeDatabaseEnrollment ?? require('../database/enrollment').initializeDatabaseEnrollment)(
-              config, reserved, { ...dependencies, registry })
-          }
-          connection = await registry.activateConnection(binding.organizationId, reserved.connectionId)
+          connection = await registerWorkfrontConnection(config, binding, dependencies)
         } else {
           connection = await findTenantConnection(binding.organizationId, config, dependencies)
         }
         assertRegisteredBinding(connection, binding)
+        if (input.operation === 'connectTenantOrganization') {
+          await provisionWorkfrontConnection(config, connection, setupServices.session?.sessionID,
+            dependencies.subscriptionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY, { ...dependencies, fetch })
+        }
         result = response(200, { requestId, data: {
           serviceMode: 'multiTenant', registered: true, ...tenantDescriptor({
             ...connection, organizationId: binding.organizationId
@@ -383,7 +393,13 @@ function createAction (config, dependencies = {}) {
         const roleAware = ['getTenantSubscriptionStatus', 'getTenantSubscriptionHealth'].includes(input.operation)
         const context = await resolveWorkfrontTenant(headers, config, dependencies, setupServices, roleAware)
         if (input.operation === 'getTenantContext') {
-          result = response(200, { requestId, data: tenantDescriptor(context) }, headers.origin, config)
+          const limits = input.includeUploadConcurrency ? require('./uploads').settings(config) : undefined
+          result = response(200, { requestId, data: {
+            ...tenantDescriptor(context),
+            ...(limits ? { upload: { concurrency: {
+              perUser: limits.maxConcurrentPerUser, perTenant: limits.maxConcurrentPerTenant
+            } } } : {})
+          } }, headers.origin, config)
         } else if (roleAware) {
           const isAdmin = setupServices.session?.isAdmin
           if (typeof isAdmin !== 'boolean') {
@@ -431,35 +447,45 @@ function createAction (config, dependencies = {}) {
           result = response(200, { requestId, data: {
             ...tenantDescriptor(context), submission: {
               allowed: true, policy: readiness.policy, registrationCheckedAt: readiness.registrationCheckedAt
-            }, upload: { maxBytes: limits.maxBytes, contentTypes: limits.contentTypes }
+            }, upload: { maxBytes: limits.maxBytes, contentTypes: limits.contentTypes,
+              ...(input.includeWorkerAttachment ? { workerAttachment: true } : {}),
+              ...(input.includeInlineUpload ? { inlineMaxRequestBytes: require('../approval-proxy/validation').MAX_REQUEST_BYTES } : {}),
+              ...(input.includeUploadConcurrency ? { concurrency: {
+                perUser: limits.maxConcurrentPerUser, perTenant: limits.maxConcurrentPerTenant
+              } } : {})
+            }
           } }, headers.origin, config)
-        } else if (require('./versioning').OPERATIONS.includes(input.operation) && require('../tenant-readiness').enabled(config)) {
-          if (!dependencies.tenantUploads) await require('../database/routing').submissionReadiness(config, context, dependencies)
+        } else if (require('./reconnection').OPERATIONS.includes(input.operation) ||
+            (require('./versioning').OPERATIONS.includes(input.operation) && require('../tenant-readiness').enabled(config))) {
           const token = tenantToken(headers)
           const tenantConfig = { ...config, host: context.host, imsOrg: context.organizationId }
           const versionResult = await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch }, async uploads => {
-            const service = require('./tenant-versioning').createTenantVersioningService(config, context, {
+            const versioningDependencies = {
               fetch, token, uploads,
-              rest: async (method, path, query, body, timeout = config.timeout) => {
+              rest: async (method, path, query, body, timeout = config.timeout, version = config.version) => {
                 const request = validateInput({ operation: 'apiRequest', tokenType: 'Bearer', method, path, query,
-                  ...(body ? { body } : {}) }, tenantConfig, true)
+                  ...(body ? { body } : {}) }, { ...tenantConfig, version }, true)
                 return (await apiRequest(request, token, fetch, timeout, requestId)).data
               }
-            })
-            return service.handle(input)
+            }
+            if (require('./reconnection').OPERATIONS.includes(input.operation)) {
+              return require('./reconnection').reconnect(config, context, input, versioningDependencies)
+            }
+            return require('./tenant-versioning').createTenantVersioningService(config, context, versioningDependencies).handle(input)
           })
           result = response(200, { requestId, data: {
             tenantId: context.tenantId, connectionId: context.connectionId,
             imsOrgId: context.organizationId, workfrontHost: context.host, result: versionResult
           } }, headers.origin, config)
         } else if ([...UPLOAD_OPERATIONS, 'attachTenantDocument'].includes(input.operation)) {
-          if (!dependencies.tenantUploads && !['getUploadStatus', 'deleteUpload'].includes(input.operation)) {
-            await require('../database/routing').submissionReadiness(config, context, dependencies)
-          }
+          const initialReadiness = !dependencies.tenantUploads && !['getUploadStatus', 'deleteUpload'].includes(input.operation)
+            ? await require('../database/routing').submissionReadiness(config, context, dependencies) : undefined
           if (!['getUploadStatus', 'deleteUpload'].includes(input.operation) && !require('../tenant-readiness').enabled(config)) {
             assertTenantOperation(input, 'workfront')
           }
-          result = await require('../database/routing').withSelectedUploads(config, context, { ...dependencies, fetch }, async service => {
+          result = await require('../database/routing').withSelectedUploads(config, context, {
+            ...dependencies, fetch, ...(initialReadiness ? { initialReadiness } : {})
+          }, async service => {
             if (input.operation === 'attachTenantDocument') {
               const attached = await service.attachDocument({ uploadId: input.uploadId, projectId: input.projectId }, tenantToken(headers))
               return response(200, { requestId, data: {
@@ -467,7 +493,7 @@ function createAction (config, dependencies = {}) {
               } }, headers.origin, config)
             } else {
               const upload = await service.handle(input, context.owner,
-                input.operation === 'finishUpload' ? tenantToken(headers) : undefined)
+                ['finishUpload', 'uploadInline'].includes(input.operation) ? tenantToken(headers) : undefined)
               return response(upload.statusCode, { requestId, data: upload.data }, headers.origin, config)
             }
           })
@@ -485,9 +511,9 @@ function createAction (config, dependencies = {}) {
           const uploads = dependencies.uploads ?? createUploadService(config, { fetch })
           const service = require('./versioning').createVersioningService(config, {
             fetch, owner, uploads, token, store: dependencies.versions,
-            rest: async (method, path, query, body, timeout = config.timeout) => {
+            rest: async (method, path, query, body, timeout = config.timeout, version = config.version) => {
               const request = validateInput({ operation: 'apiRequest', tokenType: 'Bearer', method, path, query,
-                ...(body ? { body } : {}) }, config, true)
+                ...(body ? { body } : {}) }, { ...config, version }, true)
               return (await apiRequest(request, token, fetch, timeout, requestId)).data
             }
           })
@@ -540,7 +566,7 @@ function createAction (config, dependencies = {}) {
       setupStage: result.body.error?.setupStage, subscriptionChecks: result.body.error?.subscriptionChecks
     }))
     return result
-  }
+  })))
 }
 
 exports.main = params => {

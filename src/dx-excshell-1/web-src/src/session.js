@@ -64,7 +64,30 @@ function validOffboarding (job) {
   return job === null || (job && typeof job === 'object' && !Array.isArray(job) &&
     typeof job.jobId === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(job.jobId) &&
     job.status === 'blocked' && job.phase === 'draining_work' && job.retryAllowed === false &&
-    typeof job.message === 'string' && job.message.length > 0 && job.message.length <= 512)
+    typeof job.message === 'string' && job.message.length > 0 && job.message.length <= 2048)
+}
+
+const validTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString() === value
+function validDeletion (job, offboarding) {
+  if (job === undefined || job === null) return true
+  if (!job || typeof job !== 'object' || Array.isArray(job) || !offboarding ||
+      job.jobId !== offboarding.jobId || !['running', 'blocked', 'complete'].includes(job.status) ||
+      !['draining_work', 'removing_remote_subscriptions', 'fencing', 'removing_sessions', 'removing_files',
+        'removing_database', 'removing_configuration', 'finalizing', 'completed'].includes(job.phase) ||
+      (job.status === 'complete') !== (job.phase === 'completed') ||
+      typeof job.message !== 'string' || !job.message.length || job.message.length > 2048 ||
+      typeof job.retryAllowed !== 'boolean' || typeof job.overdue !== 'boolean' ||
+      !(job.resumeAfter === null || validTime(job.resumeAfter)) ||
+      !Array.isArray(job.blockers) || job.blockers.length > 9 || new Set(job.blockers).size !== job.blockers.length ||
+      job.blockers.some(code => !['SESSION_WRITERS_PENDING', 'SUBSCRIPTION_WRITERS_PENDING',
+        'SUBSCRIPTION_OPERATION_PENDING', 'METADATA_WRITERS_PENDING', 'WORK_PENDING',
+        'CAPABILITIES_OUTSTANDING', 'EXECUTIONS_DRAINING', 'SUBSCRIPTION_OUTCOME_UNKNOWN',
+        'CONTINUATION_IN_PROGRESS'].includes(code))) return false
+  if (Object.keys(job).some(key => !['jobId', 'status', 'phase', 'message', 'retryAllowed', 'blockers',
+    'automatic', 'removeBy', 'resumeAfter', 'overdue'].includes(key))) return false
+  if (job.automatic === undefined ? job.removeBy !== undefined || job.overdue : job.automatic !== true || !validTime(job.removeBy)) return false
+  return job.status !== 'complete' || (!job.blockers.length && !job.retryAllowed && job.resumeAfter === null && !job.overdue)
 }
 
 function validExistingSessions (value) {
@@ -78,6 +101,7 @@ export function createAdminSession (api, render) {
   let controller
   let generation = 0
   let closed = false
+  let started = false
   let canIdentify = false
   let deniedMessage
   let authorizedAccess
@@ -144,7 +168,8 @@ export function createAdminSession (api, render) {
             typeof row.tenantId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(row.tenantId) ||
             typeof row.connectionId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(row.connectionId) ||
             typeof row.imsOrgId !== 'string' || !/^[a-fA-F0-9]{24}@AdobeOrg$/.test(row.imsOrgId) ||
-            !validExistingSessions(row.existingSessions) || !validOffboarding(row.offboarding) ||
+            !validExistingSessions(row.existingSessions) || !validOffboarding(row.offboarding) || !validDeletion(row.deletion, row.offboarding) ||
+            (row.deletion && row.connectionStatus !== 'suspended') ||
             typeof row.workfrontCustomerId !== 'string' || !/^[a-f0-9]{32}$/.test(row.workfrontCustomerId) ||
             typeof row.workfrontHost !== 'string' ||
             !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.my\.workfront\.(?:adobe\.com|com)$/.test(row.workfrontHost) ||
@@ -173,6 +198,7 @@ export function createAdminSession (api, render) {
     resetCustomers()
     context = undefined
     if (closed) return
+    started = true
     if (typeof next?.imsOrg !== 'string' || typeof next?.imsToken !== 'string' || !next.imsOrg || !next.imsToken) {
       render({ state: 'expired', message: 'Adobe sign-in is required. Sign in again through Experience Cloud.' })
       return
@@ -199,7 +225,7 @@ export function createAdminSession (api, render) {
   }
   async function changeCustomer (operation, hostname) {
     if (!canChange(operation) || !selectedCustomer || disabling?.state !== 'review' || disabling.operation !== operation ||
-        selectedCustomer.offboarding || (selectedCustomer.connectionStatus === 'suspended') !== (operation === 'enable')) return
+        (selectedCustomer.offboarding || selectedCustomer.deletion) || (selectedCustomer.connectionStatus === 'suspended') !== (operation === 'enable')) return
     if (hostname !== selectedCustomer.workfrontHost) {
       disabling = { state: 'review', operation, message: `Enter the exact Workfront hostname to confirm ${operation === 'enable' ? 'enabling' : 'disabling'} this organization.` }
       showCustomers()
@@ -237,6 +263,20 @@ export function createAdminSession (api, render) {
   }
   return {
     connect,
+    updateContext (next) {
+      if (closed) return
+      if (!started) return connect(next)
+      if (!context) return
+      if (typeof next?.imsOrg === 'string' && typeof next?.imsToken === 'string' &&
+          next.imsOrg === context.imsOrg && next.imsToken) {
+        context = { imsOrg: next.imsOrg, imsToken: next.imsToken }
+        return
+      }
+      clear()
+      resetCustomers()
+      context = undefined
+      render({ state: 'expired', message: 'Adobe sign-in or organization changed. Reconnect to Experience Cloud to continue.' })
+    },
     refreshCustomers: () => loadCustomers(undefined, 0),
     retryCustomers: () => loadCustomers(pageCursor, pageIndex),
     nextCustomers: () => nextCursor ? loadCustomers(nextCursor, pageIndex + 1) : undefined,
@@ -244,7 +284,7 @@ export function createAdminSession (api, render) {
     selectCustomer (tenantId, connectionId) {
       if ((!canChange() && !canChange('enable')) || disabling?.state === 'saving') return
       const customer = customerCollection.customers.find(row => row.tenantId === tenantId && row.connectionId === connectionId)
-      if (!customer || customer.offboarding || !canChange(customer.connectionStatus === 'suspended' ? 'enable' : 'disable')) return
+      if (!customer || customer.offboarding || customer.deletion || !canChange(customer.connectionStatus === 'suspended' ? 'enable' : 'disable')) return
       selectedCustomer = selectedCustomer === customer ? undefined : customer
       disabling = undefined
       notice = undefined

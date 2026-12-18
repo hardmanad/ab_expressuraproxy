@@ -144,6 +144,26 @@ test('discovery exposes only the selected connection and never claims submission
   assert.equal((await h.action(params(search, ORG_A, {}, { serviceMode: 'singleTenant' }))).statusCode, 400)
 })
 
+test('read-only tenant discovery advertises configured upload concurrency without submission readiness', async () => {
+  const selected = prepareConfiguration({ ...environment,
+    WORKFRONT_UPLOAD_CONCURRENCY_PER_USER: '2', WORKFRONT_UPLOAD_CONCURRENCY_PER_TENANT: '5'
+  })['workfront-proxy']
+  const h = harness()
+  const action = createWorkfrontAction(selected, h.dependencies)
+  const result = await action(params({ operation: 'getTenantContext', includeUploadConcurrency: true }, ORG_B))
+  assert.equal(result.statusCode, 200, JSON.stringify(result.body))
+  assert.deepEqual(result.body.data.upload.concurrency, { perUser: 2, perTenant: 5 })
+  assert.equal(result.body.data.submission.allowed, false)
+  assert.equal(result.body.data.imsOrgId, ORG_B)
+  assert.deepEqual(h.calls, [])
+  const plain = await action(params({ operation: 'getTenantContext', includeUploadConcurrency: false }))
+  assert.equal(plain.body.data.upload, undefined)
+  for (const extra of [{ includeUploadConcurrency: 3 }, { includeUploadConcurrency: true, perUser: 10 },
+    { includeUploadConcurrency: true, includeWorkerAttachment: true }]) {
+    assert.equal((await action(params({ operation: 'getTenantContext', ...extra }))).statusCode, 400)
+  }
+})
+
 test('scopes resource ownership to environment, tenant, connection and verified individual', async () => {
   const h = harness()
   const config = configs['workfront-proxy']

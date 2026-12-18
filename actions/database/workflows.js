@@ -1,5 +1,4 @@
-const { createHash } = require('node:crypto')
-const { TenantUploadStore, scopeOf } = require('../workfront-proxy/tenant-storage')
+const { TenantUploadStore, scopeOf, uploadIdFor, assertReconnection } = require('../workfront-proxy/tenant-storage')
 const { UploadStore, UUID } = require('../workfront-proxy/storage')
 const { settings, WORKER_LIMIT_MS } = require('../workfront-proxy/uploads')
 const { validRecords } = require('../workfront-proxy/tenant-versioning')
@@ -11,14 +10,6 @@ const kinds = { group: 'groups', operation: 'operations', target: 'targets' }
 const invalid = () => new ProxyError(503, 'DATABASE_WORKFLOW_INVALID', 'Database workflow metadata is invalid. Existing references were kept.')
 const conflict = () => new ProxyError(409, 'VERSION_CONFLICT', 'Submission progress changed. Read the retained outcome before continuing.')
 const blocked = () => new ProxyError(503, 'DATABASE_CUTOVER_REQUIRED', 'This connection has no verified active Database authority. Files must not be bypassed.')
-
-function uploadIdFor (scope, owner, submissionId) {
-  const bytes = createHash('sha256').update(JSON.stringify([scope, owner, submissionId])).digest().subarray(0, 16)
-  bytes[6] = (bytes[6] & 15) | 64
-  bytes[8] = (bytes[8] & 63) | 128
-  const text = bytes.toString('hex')
-  return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`
-}
 
 class DatabaseTenantWorkflowStore extends TenantUploadStore {
   constructor (config, context, repository, files, fetch) {
@@ -163,6 +154,8 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
       const upload = {
         uploadId: id, owner, submissionId: input.submissionId, fileName: input.fileName,
         contentType: input.contentType, sizeBytes: input.sizeBytes, state: 'open',
+        ...(input.attachment ? { attachment: input.attachment } : {}),
+        ...(input.inlineDigest ? { inlineDigest: input.inlineDigest } : {}),
         expiresAt: Date.now() + this.limits.allocationSeconds * 1000,
         retainUntil: Date.now() + this.limits.retentionSeconds * 1000, readinessRevision: lease.revision
       }
@@ -192,12 +185,30 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
     return { created, record: (await this.getIntent(id, owner)).upload }
   }
 
+  async importAssociation (intent) {
+    this.assertOwner(intent.owner)
+    await this.assertActiveConnection()
+    const saved = await this.getIntentBySubmission(intent.submissionId, intent.owner)
+    if (saved) return assertReconnection(saved, intent)
+    const value = { ...intent, reservation: { phase: 'released' }, matchPending: true }
+    this.validateIntent(value)
+    try {
+      return (await this.repository.insert('intents', intent.uploadId, value, { owner: intent.owner })).record.value
+    } catch (error) {
+      if (error.code !== 'DATABASE_REVISION_CONFLICT') throw error
+      return assertReconnection(await this.getIntentBySubmission(intent.submissionId, intent.owner), intent)
+    }
+  }
+
   async getUpload (owner, id, job = false) {
     this.assertOwner(owner)
+    const control = job ? await this.control(true) : null
     const record = job ? await this.repository.findIntent(owner, { jobId: id }) : await this.intentRecord(id, owner)
     if (!record?.value.upload) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The staging allocation or job was not found.')
     this.validateIntent(record.value)
-    await this.reconcile(record.value)
+    if (!job || control.value.reservations.some(slot => slot.uploadId === record.value.uploadId && slot.jobId)) {
+      await this.reconcile(record.value)
+    }
     return record.value.upload
   }
 
@@ -225,6 +236,10 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
   async queueUpload (owner, input, props, candidateJobId, lease) {
     const journal = await this.mutateIntent(input.uploadId, owner, value => {
       const upload = value.upload
+      if (upload?.jobId) {
+        if (upload.transferId !== input.transferId || upload.sourceETag !== props.etag) throw conflict()
+        return
+      }
       if (!upload || upload.state !== 'open' || upload.expiresAt <= Date.now() ||
           upload.readinessRevision !== lease.revision || value.reservation.phase !== 'reserved') throw conflict()
       if (value.execution) {
@@ -234,14 +249,15 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
           queuedAt: Date.now(), dispatch: 'prepared' }
       }
     }, { admission: true })
+    if (journal.record.value.upload.jobId) return journal.record.value.upload
     const execution = journal.record.value.execution
     await this.changeControl(reservations => {
       const slot = reservations.find(item => item.uploadId === input.uploadId && item.owner === owner)
       if (!slot) throw invalid()
       if (slot.jobId === execution.jobId) return
-      if (slot.jobId || reservations.filter(item => item.jobId).length >= 2 ||
-          reservations.some(item => item.jobId && item.owner === owner)) {
-        throw new ProxyError(429, 'TENANT_UPLOAD_BUSY', 'An upload is already running for this user, or the connection execution limit is full.')
+      if (slot.jobId || reservations.filter(item => item.jobId).length >= this.limits.maxConcurrentPerTenant ||
+          reservations.filter(item => item.jobId && item.owner === owner).length >= this.limits.maxConcurrentPerUser) {
+        throw new ProxyError(429, 'TENANT_UPLOAD_BUSY', 'The user or connection upload execution limit is full.')
       }
       slot.jobId = execution.jobId
     })
@@ -335,7 +351,7 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
     if (revision === null) {
       const result = await this.repository.insert(kinds[kind], identifier, data, options)
       if (!result.created) throw conflict()
-      return
+      return result.record
     }
     try {
       return await this.repository.compareAndSwap(kinds[kind], identifier, revision, data, { ...options, checkpoint: !admission })

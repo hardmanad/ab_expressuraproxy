@@ -233,8 +233,15 @@ class TenantMetadataRepository {
       previous.value.kind === 'recallApproval' && next.value.result?.recalled === true &&
       next.value.result.documentId === previous.value.documentId &&
       next.value.result.documentVersionId === previous.value.expectedVersionId
+    const confirmedAttachment = kind === 'operations' && previous.value.state === 'writing' && next.value.state === 'completed' &&
+      previous.value.kind === 'attachVersion' && next.value.kind === 'attachVersion' &&
+      next.value.expectedVersionId === previous.value.expectedVersionId &&
+      (!previous.value.documentId || previous.value.documentId === next.value.documentId) &&
+      require('../workfront-proxy/tenant-versioning').validRecords({
+        group: [], target: [], operation: [{ id: key, owner, value: next.value }]
+      })
     if (kind === 'operations' && (next.value.fingerprint !== previous.value.fingerprint ||
-        (!confirmedRecall && !operationTransitions[previous.value.state].includes(next.value.state)))) throw conflict()
+        (!confirmedRecall && !confirmedAttachment && !operationTransitions[previous.value.state].includes(next.value.state)))) throw conflict()
     if (kind === 'targets' && next.value.owner !== previous.value.owner) throw conflict()
     if (checkpoint && this.registry.assertCheckpointConnection) await this.registry.assertCheckpointConnection(this.scope)
     else await this.registry.assertActiveConnection(this.scope)

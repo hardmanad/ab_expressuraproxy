@@ -46,6 +46,7 @@ async function harness () {
   }
   const get = (record, key) => key.split('.').reduce((value, field) => value?.[field], record)
   const matches = (record, filter) => Object.entries(filter).every(([key, value]) => {
+    if (key === '$or') return Array.isArray(value) && value.some(branch => matches(record, branch))
     const actual = get(record, key)
     if (!value || typeof value !== 'object') return actual === value
     return Object.entries(value).every(([operator, expected]) => operator === '$gt' ? actual > expected
@@ -94,6 +95,19 @@ async function harness () {
           if (row) state.records.delete(row._id)
           if (hooks.afterDelete) await hooks.afterDelete(name, filter)
           return { acknowledged: true, deletedCount: row ? 1 : 0 }
+        },
+        async deleteMany (filter) {
+          calls.push({ method: 'deleteMany', name, filter })
+          if (hooks.beforeDelete) await hooks.beforeDelete(name, filter)
+          let deletedCount = 0
+          for (const row of [...state.records.values()]) {
+            if (matches(row, filter)) {
+              state.records.delete(row._id)
+              deletedCount++
+            }
+          }
+          if (hooks.afterDelete) await hooks.afterDelete(name, filter)
+          return { acknowledged: true, deletedCount }
         },
         find (filter) {
           let order = {}

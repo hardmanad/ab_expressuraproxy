@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { UploadStore, UUID } = require('./storage')
-const { ProxyError } = require('./validation')
-const { connectionIsValid, TenantRegistry, validOffboardingFence } = require('../tenant-registry')
+const { ProxyError, validWorkerAttachment } = require('./validation')
+const { connectionIsValid, TenantRegistry, validOffboardingFence, METADATA_WRITE_ATTEMPTS } = require('../tenant-registry')
 const { readBody } = require('../approval-proxy/transport')
 const { validMigration } = require('../database/markers')
 
@@ -25,6 +25,24 @@ function scopeOf (config, context) {
     environment: hash(config.ownerNamespace), tenantId: context.tenantId, connectionId: context.connectionId,
     organizationId: context.organizationId, customerId: context.customerId, host: context.host
   }
+}
+
+function uploadIdFor (scope, owner, submissionId) {
+  const bytes = createHash('sha256').update(JSON.stringify([scope, owner, submissionId])).digest().subarray(0, 16)
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const text = bytes.toString('hex')
+  return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`
+}
+
+function assertReconnection (saved, intent) {
+  if (!saved?.reconnected || saved.metadataDigest !== intent.metadataDigest ||
+      saved.owner !== intent.owner || saved.submissionId !== intent.submissionId ||
+      saved.documentId !== intent.documentId || saved.documentVersionId !== intent.documentVersionId ||
+      saved.projectId !== intent.projectId || saved.phase !== 'attached') {
+    throw new ProxyError(409, 'RECONNECTION_CONFLICT', 'This recovery identity is already used by another submission. Saved associations were kept.')
+  }
+  return saved
 }
 
 class TenantUploadStore extends UploadStore {
@@ -66,10 +84,13 @@ class TenantUploadStore extends UploadStore {
         new Set(data.intents.map(item => item?.owner + ':' + item?.submissionId)).size !== data.intents.length) throw invalid()
     for (const item of data.intents) {
       if (!only(item, ['uploadId', 'owner', 'submissionId', 'metadataDigest', 'phase', 'createdAt',
-        'filesRemoved', 'projectId', 'attachmentAt', 'documentId', 'documentVersionId', 'approval', 'deletionEvents', 'versionTarget']) ||
+        'filesRemoved', 'projectId', 'attachmentAt', 'documentId', 'documentVersionId', 'approval', 'deletionEvents', 'versionTarget', 'reconnected']) ||
           !UUID.test(item.uploadId ?? '') || !UUID.test(item.submissionId ?? '') ||
           !HASH.test(item.owner ?? '') || !HASH.test(item.metadataDigest ?? '') ||
           !PHASES.includes(item.phase) || !integer(item.createdAt) ||
+          (item.reconnected !== undefined && (item.reconnected !== true || item.phase !== 'attached' ||
+            item.filesRemoved !== true || item.approval !== undefined || item.versionTarget !== undefined ||
+            data.uploads.some(upload => upload.uploadId === item.uploadId))) ||
           (item.filesRemoved !== undefined && typeof item.filesRemoved !== 'boolean') ||
           (item.attachmentAt !== undefined && !integer(item.attachmentAt)) ||
           ['projectId', 'documentId', 'documentVersionId'].some(key => item[key] !== undefined && !ID.test(item[key])) ||
@@ -97,7 +118,9 @@ class TenantUploadStore extends UploadStore {
     for (const item of data.uploads) {
       if (!only(item, ['uploadId', 'owner', 'submissionId', 'fileName', 'contentType', 'sizeBytes',
         'state', 'expiresAt', 'retainUntil', 'capabilityExpiresAt', 'jobId', 'transferId', 'sourceETag',
-        'queuedAt', 'startedAt', 'dispatchConfirmed', 'handle', 'error', 'readinessRevision']) ||
+        'queuedAt', 'startedAt', 'dispatchConfirmed', 'handle', 'error', 'readinessRevision', 'attachment', 'inlineDigest']) ||
+          (item.attachment !== undefined && !validWorkerAttachment(item.attachment)) ||
+          (item.inlineDigest !== undefined && (!HASH.test(item.inlineDigest) || !validWorkerAttachment(item.attachment))) ||
           !UUID.test(item.uploadId ?? '') || !UUID.test(item.submissionId ?? '') || !HASH.test(item.owner ?? '') ||
           !STATES.includes(item.state) || typeof item.fileName !== 'string' ||
           !item.fileName.length || Buffer.byteLength(item.fileName) > 255 || /["/\\\u0000-\u001f\u007f]/.test(item.fileName) ||
@@ -128,7 +151,9 @@ class TenantUploadStore extends UploadStore {
   }
 
   metadataDigest (item) {
-    return hash(JSON.stringify([item.fileName, item.contentType, item.sizeBytes]))
+    return hash(JSON.stringify([item.fileName, item.contentType, item.sizeBytes,
+      ...(item.attachment ? [[item.attachment.projectId, item.attachment.documentId ?? null, item.attachment.expectedVersionId ?? null]] : []),
+      ...(item.inlineDigest ? [item.inlineDigest] : [])]))
   }
 
   async read () {
@@ -156,6 +181,18 @@ class TenantUploadStore extends UploadStore {
       throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'Files admission is fenced. Reconcile the connection migration; do not replay submissions.')
     }
     return active
+  }
+
+  async getUpload (owner, identifier, job = false) {
+    await this.registry.assertErasureOpen(this.scope)
+    const { data } = await this.read()
+    if (data.migration?.phase === 'database') {
+      throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'Files is fenced for Database migration. Existing outcomes were kept.')
+    }
+    const upload = data.uploads.find(item => (job ? item.jobId : item.uploadId) === identifier)
+    if (!upload) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The job was not found.')
+    if (upload.owner !== owner) throw new ProxyError(403, 'UPLOAD_NOT_OWNED', 'The upload belongs to another verified individual.')
+    return upload
   }
 
   async fenceMigration (id, fencedAt) {
@@ -203,8 +240,20 @@ class TenantUploadStore extends UploadStore {
     }
   }
 
+  async importAssociation (intent) {
+    return this.edit(data => {
+      const saved = data.intents.find(item => item.owner === intent.owner && item.submissionId === intent.submissionId)
+      if (saved) return assertReconnection(saved, intent)
+      if (data.intents.length >= MAX_INTENTS) {
+        throw new ProxyError(507, 'TENANT_TRACKING_QUOTA_EXCEEDED', 'Retained submission capacity is full. Existing links were kept.')
+      }
+      data.intents.push(intent)
+      return intent
+    }, { admission: true })
+  }
+
   async editWithPermit (change, { admission, migrationWrite, expectedETag }, permit) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < METADATA_WRITE_ATTEMPTS; attempt++) {
       const { data, etag } = await this.read()
       if (expectedETag !== undefined && etag !== expectedETag) {
         throw new ProxyError(409, 'MIGRATION_SNAPSHOT_CHANGED', 'The fenced source changed before cutover. Existing records were kept.')
@@ -276,4 +325,4 @@ class TenantUploadStore extends UploadStore {
   }
 }
 
-module.exports = { TenantUploadStore, scopeOf, MAX_INTENTS, MAX_BYTES }
+module.exports = { TenantUploadStore, scopeOf, uploadIdFor, assertReconnection, MAX_INTENTS, MAX_BYTES }
