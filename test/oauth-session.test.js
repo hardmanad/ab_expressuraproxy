@@ -6,6 +6,7 @@ const { createAction, validateConfig } = require('../actions/oauth-session')
 const { SessionStore } = require('../actions/oauth-session/storage')
 const { createCleanup } = require('../actions/oauth-session/cleanup')
 const { SCOPES, MAX_AGE, hash } = require('../actions/oauth-session/session')
+const { prepareConfiguration } = require('../scripts/configure-action')
 
 const ORIGIN = 'https://iframe.example'
 const ORG = '000000000000000000000001@AdobeOrg'
@@ -804,9 +805,34 @@ test('deployment protects environment-referenced secret defaults and never bundl
   assert.match(action, /logs: 0/)
   assert.match(action, /OAUTH_WEB_CLIENT_SECRET: \$OAUTH_WEB_CLIENT_SECRET/)
   assert.match(action, /OAUTH_TOKEN_ENCRYPTION_KEY: \$OAUTH_TOKEN_ENCRYPTION_KEY/)
-  const generated = path.join(__dirname, '../actions/oauth-session/config.json')
-  if (fs.existsSync(generated)) {
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(generated, 'utf8'))).sort(),
-      ['clientId', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'serviceMode', 'timeout'])
+  for (const serviceMode of ['singleTenant', 'multiTenant']) {
+    const privateValues = {
+      ...defaults,
+      ADOBE_S2S_CLIENT_SECRET: 'synthetic-s2s-private-secret',
+      AIO_runtime_auth: 'synthetic-runtime-private-auth'
+    }
+    const configurations = prepareConfiguration({
+      WORKFRONT_HOST: config.host,
+      IMS_ORG_ID: config.imsOrg,
+      OAUTH_WEB_CLIENT_ID: config.clientId,
+      OAUTH_SPA_CLIENT_ID: 'synthetic-spa-client',
+      WORKFRONT_OWNER_NAMESPACE: config.ownerNamespace,
+      SERVICE_MODE: serviceMode,
+      ADOBE_S2S_CLIENT_ID: 'synthetic-s2s-client',
+      ADOBE_S2S_SCOPES: 'openid,AdobeID',
+      AIO_DB_REGION: 'amer',
+      ...privateValues
+    })
+    const generated = configurations['oauth-session']
+    assert.deepEqual(Object.keys(generated).sort(),
+      ['clientId', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'serviceMode',
+        ...(serviceMode === 'multiTenant' ? ['tenantSetup'] : []), 'timeout'])
+    if (serviceMode === 'multiTenant') {
+      assert.deepEqual(generated.tenantSetup, configurations['workfront-proxy'])
+    }
+    const bundled = JSON.stringify(generated)
+    for (const secret of Object.values(privateValues)) {
+      assert.ok(!bundled.includes(secret), 'Session configuration must not contain secrets')
+    }
   }
 })

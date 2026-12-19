@@ -833,9 +833,18 @@ test('experimental admission uses both saved registrations, not observed deliver
     assert.equal((await h.action(request)).body.data.upload.workerAttachment, true)
     request.__ow_body = encoded({ operation: 'getTenantSubmissionContext', includeInlineUpload: true })
     assert.equal((await h.action(request)).body.data.upload.inlineMaxRequestBytes, 65536)
+    request.__ow_body = encoded({ operation: 'getTenantContext', includeUploadConcurrency: true })
+    const contextResponse = await h.action(request)
+    assert.equal(contextResponse.statusCode, 200)
+    assert.equal(contextResponse.body.data.connectionId, connection.connectionId)
+    assert.deepEqual(contextResponse.body.data.upload, {
+      concurrency: { perUser: 3, perTenant: 6 }
+    })
+    assert.equal(contextResponse.body.data.submission.allowed, false)
+    assert.equal(contextResponse.body.data.submission.code, 'TENANT_SUBMISSION_NOT_READY')
     for (const input of [
       { operation: 'getTenantSubmissionContext', includeUploadConcurrency: 'true' },
-      { operation: 'getTenantContext', includeUploadConcurrency: true },
+      { operation: 'getTenantContext', includeUploadConcurrency: 'true' },
       { operation: 'getTenantSubmissionContext', includeWorkerAttachment: 'true' },
       { operation: 'getTenantContext', includeWorkerAttachment: true },
       { operation: 'getTenantSubmissionContext', includeInlineUpload: 'true' },

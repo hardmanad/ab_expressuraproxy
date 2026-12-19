@@ -26,7 +26,7 @@ const connections = new Map([
 ])
 const search = { operation: 'searchEsmProjects', tokenType: 'Bearer', query: 'Design' }
 const uuid = '550e8400-e29b-41d4-a716-446655440000'
-const logger = { info () {}, error () {} }
+const logger = { info () {}, debug () {}, error () {} }
 
 function params (body = search, organizationId = ORG_A, headers = {}, extra = {}) {
   return {
