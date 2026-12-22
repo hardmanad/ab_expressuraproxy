@@ -35,6 +35,23 @@ application:
             annotations:
               final: true
               provide-api-key: true
+          installation-preflight:
+            function: actions/installation-preflight/index.js
+            web: false
+            runtime: nodejs:22
+            inputs:
+              ADOBE_S2S_CLIENT_ID: $ADOBE_S2S_CLIENT_ID
+              ADOBE_S2S_CLIENT_SECRET: $ADOBE_S2S_CLIENT_SECRET
+              ADOBE_S2S_SCOPES: $ADOBE_S2S_SCOPES
+              IMS_ORG_ID: $IMS_ORG_ID
+            limits:
+              timeout: 60000
+              memory: 256
+              logs: 0
+            annotations:
+              final: true
+              provide-api-key: true
+              include-ims-credentials: true
           database-status:
             function: actions/database/index.js
             web: false

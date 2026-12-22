@@ -607,6 +607,166 @@ credential. A fixed-mode switch without its new complete Database credential
 fails validation; import/configure that fresh workspace explicitly first.
 The helper never provisions, deploys or publishes.
 
+### Read-only installation and Database compatibility preflight
+
+An existing workspace can have current Database indexes and migrated tenants but
+still fail the unified release's immutable installation guard. An incompatible
+profile marker, legacy integration Files, or another ownership scope can block
+normal operations. A successful deployment or publisher customer listing does
+not verify this compatibility.
+
+Use the separate private `installation-preflight` action before upgrading existing
+workload actions. It shares the new code's installation, Database binding, index
+and tenant authority checks but never creates a missing profile marker, changes
+registration state, sets up indexes, or writes/deletes Files or Database records.
+It runs inside Runtime with `provide-api-key: true`; local Files access is not
+required. Its private S2S defaults must belong to the target workspace.
+
+Use a checkout containing this action. Restore/configure the target workspace's
+original complete application environment and Console configuration first;
+preserve its mode, ownership namespace, OAuth encryption key and credentials.
+For Production, do not reuse Stage values or infer compatibility from Stage
+results. Confirm `aio where` explicitly reports the intended workspace.
+
+Keep the source checkout on the candidate branch containing the new checker and
+installation rules. Git branches do not select Console workspaces, and ignored
+`.env`/`.aio` files do not switch when checking out another branch. Moving only the
+checker to an older branch can omit its dependencies or test the wrong rules.
+
+For the most explicit isolation, build its ZIP locally and upload that one
+artifact directly through the Runtime action API. Do not run an unfiltered
+`aio app deploy` during this preflight.
+
+1. Privately back up the current workspace configuration. Restore the target's
+   original working `.env` and `.aio`, or import its Console export without service
+   synchronization and restore the original target-specific application settings:
+
+   ```sh
+   aio app use /secure/path/to/Production.json --merge --no-service-sync
+   aio where
+   ```
+
+   Import does not deploy actions, but merging can retain old custom aliases:
+   verify Production's complete configuration, not just its Runtime namespace.
+   Keep its original ownership namespace and encryption key. Do not copy Stage's
+   user OAuth or S2S credentials. Frontend configuration need not change for this
+   private CLI check.
+
+2. With target configuration in place, rebuild only the candidate checker:
+
+   ```sh
+   aio app build --action installation-preflight --no-web-assets
+   ls -lh dist/application/actions/expressuraproxy/installation-preflight.zip
+   ```
+
+   This is a local build, not a deployment. The hook may regenerate other ignored
+   local configuration files; no existing Runtime action is updated. Do not reuse
+   a ZIP built with another workspace's configuration.
+
+3. Confirm the destination again, then securely update exactly one named private
+   action, including its target-specific S2S defaults:
+
+   ```sh
+   aio where
+   npm run preflight:deploy -- --namespace 27200-expressuraproxy
+   ```
+
+   Use `--create` only if the checker does not yet exist. The helper reads `.env`
+   privately (`--env /secure/path/to/Production.env` selects another file), checks
+   its namespace and public configuration against the locally generated build
+   configuration, and verifies the Runtime namespace exposed by your existing
+   AIO authentication before uploading. It preserves your current CLI credentials
+   and login context, pins only the destination namespace, and uses normal
+   `aio runtime action update` authentication. It does not replace your CLI
+   credentials with `AIO_runtime_auth` from `.env`. Always perform step 2 immediately before
+   this step; the helper does not rebuild or validate the contents of an old ZIP.
+   It attaches S2S defaults through a temporary mode-0600 JSON file inside a
+   private mode-0700 directory, removes both on success/failure, and withholds
+   raw CLI output. Secrets are not put into command-line arguments.
+
+   `npm` is only a convenience for starting the helper; it does not authenticate
+   or deploy by itself. The equivalent command without npm is:
+
+   ```sh
+   node scripts/deploy-preflight.js --namespace 27200-expressuraproxy
+   ```
+
+   A bare ZIP upload through `aio` does not attach the manifest's private S2S
+   defaults, which is why this helper creates the temporary parameter file.
+   `PREFLIGHT_NAMESPACE_LOOKUP_FAILED` identifies the read-only namespace check;
+   reproduce that step safely with `aio runtime namespace list --json`.
+   `PREFLIGHT_ACTION_UPLOAD_FAILED` identifies the checker upload. Both report
+   the CLI exit status or a known executable/timeout error without exposing
+   raw action output, which can contain private defaults.
+
+   This command updates only `expressuraproxy/installation-preflight`. It does not
+   deploy the manifest, update package configuration, register triggers, publish
+   web assets, or replace other actions. Do not run a full application deployment.
+   New helper code bundled inside its ZIP is private to that action; it does not
+   replace helpers in existing workload bundles.
+
+4. Invoke it against the explicitly expected namespace:
+
+```sh
+# Replace this example with the target workspace's exact Runtime namespace.
+npm run preflight:installation -- \
+  --param expectedNamespace 27200-expressuraproxy
+```
+
+The explicit namespace must match both the executing Runtime namespace and the
+configuration embedded during build. Configuration overrides are rejected.
+The upload does not upgrade existing upload, OAuth, webhook, worker or
+administration actions. It does add one private Runtime action;
+the inspection itself does not change stored data.
+
+Interpret the returned JSON, not just the CLI exit code:
+
+- `installationCompatible: true`: the exact installation guard permits this
+  configuration. An absent marker reports `markerWouldBeCreated: true`, but
+  this checker does not create it or test write permissions.
+- `installationCompatible: false`: do not upgrade yet. `profile-identity`
+  reports mismatched field names; `legacy-files` reports nonempty legacy prefixes
+  and counts; `registry-ownership` reports conflicting registry entries.
+- `installationCompatible: null`, an error, or no completed result: inconclusive.
+  Resolve namespace, credentials, invalid inventories, transport or execution
+  failures before proceeding. Do not treat a failed inspection as approval.
+
+- `databaseCompatible: true`: the target Runtime/S2S/Database binding and current
+  required indexes were verified, and every non-pending canonical registration
+  has a matching customer claim, immutable authority marker, and verified
+  Database control record. Suspended/offboarding registrations are included;
+  their being Database-compatible does not enable uploads or bypass suspension.
+- `databaseCompatible: false`: a definite binding/configuration, index or tenant
+  authority incompatibility was found. Inspect `database.error.bindingCheck`,
+  `database.missing` and each entry in `database.tenants`. For example,
+  `credentials.client`, `credentials.organization` or `credentials.scopes`
+  identifies mismatched private defaults without returning credential values.
+- `databaseCompatible: null`: Database inspection could not finish reliably.
+  Transport/token/SDK errors, invalid inventories and cleanup failures are not
+  passes. Fix the reported error and rerun; installation compatibility can
+  remain `true` while Database compatibility is `false` or `null`.
+
+`databaseAuthorityInspected` is `true` only after completing the registry
+inventory and reaching a conclusive result for every required connection.
+`database.tenantCount` includes pending registrations. Each pending entry
+explicitly reports `authorityRequired: false` and `authorityVerified: null`:
+registration has not completed and no Database authority is required yet.
+All other entries require authority verification. A zero-tenant result verifies
+only infrastructure; confirm the count matches the connections you expect.
+Confirmed failed tenant checks also count as inspected, not as compatible.
+
+Proceed only when both compatibility fields are `true` and the expected
+registration inventory is present. No completed JSON result is not approval.
+This checker does not test write permissions, session decryption, subscription
+health or Workfront provider behavior. Existing `database-status` and
+`database-maintenance` actions can still contain older code; their outputs do
+not describe this candidate checker. Verify a small end-to-end upload after an
+approved upgrade.
+
+Do not bypass the installation guard or delete the profile marker as a
+workaround. Inspect a failed result first; cleanup or conversion of stored data
+requires a separate, scoped decision.
+
 ### Preparing self-hosted uninstall
 
 Use the administrator cleanup UI **before** removing the intended App Builder

@@ -6,8 +6,8 @@ const { createTenantRegistry } = require('./tenant-registry')
 const { fixed, validateFixedConfiguration, assertFixedBinding } = require('./service-profile')
 
 const KEY = 'installation/profile-v1.json'
-const mismatch = () => new ProxyError(409, 'INSTALLATION_CONFIGURATION_MISMATCH',
-  'This initialized workspace has another immutable profile, host, organization or namespace. Use a fresh workspace; retained data was not changed.')
+const mismatch = (options = {}) => new ProxyError(409, 'INSTALLATION_CONFIGURATION_MISMATCH',
+  'This initialized workspace has another immutable profile, host, organization or namespace. Use a fresh workspace; retained data was not changed.', options)
 const required = () => new ProxyError(409, 'FIXED_SETUP_REQUIRED',
   'A Workfront system administrator must finish this installation setup before normal application access.')
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -53,13 +53,14 @@ async function installationStore (config, dependencies = {}) {
   }
 }
 
-async function assertInstallation (config, dependencies = {}, options = {}) {
+async function inspectInstallation (config, dependencies = {}, options = {}) {
   if (fixed(config)) validateFixedConfiguration(config)
   const store = await installationStore(config, dependencies)
   let saved = await store.read()
   if (saved) {
     const expected = identity(config)
-    if (Object.keys(expected).some(key => saved.data[key] !== expected[key])) throw mismatch()
+    const mismatchedFields = Object.keys(expected).filter(key => saved.data[key] !== expected[key])
+    if (mismatchedFields.length) throw mismatch({ installationCheck: 'profile-identity', mismatchedFields })
     if (fixed(config) && !options.allowIncomplete && saved.data.state !== 'ready') throw required()
     if (options.connection && fixed(config) &&
         ['tenantId', 'connectionId', 'customerId'].some(key => saved.data[key] !== options.connection[key])) throw mismatch()
@@ -70,17 +71,28 @@ async function assertInstallation (config, dependencies = {}, options = {}) {
       const legacy = []
       for (const prefix of ['workfront-proxy/', 'workfront-versioning/', 'oauth-session/v1/', 'workfront-deletions/']) {
         const listed = await store.files.list(prefix)
-        if (!Array.isArray(listed)) throw mismatch()
-        legacy.push(...listed)
+        if (!Array.isArray(listed)) throw mismatch({ installationCheck: 'files-inventory-unverified' })
+        if (listed.length) legacy.push({ prefix, count: listed.length })
       }
       const existing = await store.files.list('tenant-registry/v1/')
       const environment = createHash('sha256').update(config.ownerNamespace).digest('hex')
-      if (!Array.isArray(legacy) || !Array.isArray(existing)) throw mismatch()
-      if (legacy.length || existing.some(entry => {
+      if (!Array.isArray(existing)) throw mismatch({ installationCheck: 'files-inventory-unverified' })
+      const conflictingRegistryEntries = existing.filter(entry => {
         const name = typeof entry === 'string' ? entry : entry?.name
         return typeof name !== 'string' || !name.startsWith(`tenant-registry/v1/${environment}/`)
-      })) throw mismatch()
+      }).length
+      if (legacy.length) throw mismatch({ installationCheck: 'legacy-files', legacyPrefixes: legacy })
+      if (conflictingRegistryEntries) throw mismatch({ installationCheck: 'registry-ownership', conflictingRegistryEntries })
     }
+  }
+  return { store, saved }
+}
+
+async function assertInstallation (config, dependencies = {}, options = {}) {
+  const inspected = await inspectInstallation(config, dependencies, options)
+  const { store } = inspected
+  let { saved } = inspected
+  if (!saved && !fixed(config)) {
     // A publisher marker does not touch customer identities or select their storage authority.
     try { await store.put({ ...identity(config), state: 'ready' }, null) } catch (error) {
       if (error.code !== 'INSTALLATION_BUSY') throw error
@@ -153,4 +165,4 @@ async function setupFixed (config, binding, sessionId, key, dependencies = {}) {
   return connection
 }
 
-module.exports = { KEY, hash, identity, installationStore, assertInstallation, assertFresh, setupFixed, required }
+module.exports = { KEY, hash, identity, installationStore, inspectInstallation, assertInstallation, assertFresh, setupFixed, required }
