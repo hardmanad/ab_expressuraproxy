@@ -19,6 +19,7 @@
     "build": "aio app build",
     "deploy": "aio app deploy",
     "workspace:use": "node scripts/use-workspace.js",
+    "workspace:backups": "node scripts/generate-workspace-backups.js",
     "preflight:installation": "aio runtime action invoke expressuraproxy/installation-preflight --result",
     "check:preflight": "node --check actions/installation-preflight/index.js && node --check scripts/deploy-preflight.js && node --check test/workspace-preflight.test.js",
     "preflight:deploy": "node scripts/deploy-preflight.js"

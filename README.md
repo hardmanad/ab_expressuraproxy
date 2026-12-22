@@ -7,6 +7,13 @@ Adobe Workfront, plus a publisher-only Experience Cloud administration UI.
 in order in a nonproduction workspace. This guide covers local setup, credentials,
 Database provisioning, compilation, deployment and first-use verification.
 
+If you arrived from the
+[Express add-on README](https://github.com/hardmanad/express-ura-addon#readme),
+stay in this backend checkout for steps 1-8. Then return to that README to build,
+load and package the add-on; step 9 below describes the backend effects of its
+first administrator setup. This repository does **not** build or upload the
+Express add-on ZIP.
+
 ## Contents
 
 1. [Choose the installation mode](#1-choose-the-installation-mode)
@@ -67,8 +74,8 @@ host/organization, Runtime namespace or ownership namespace is rejected. Legacy
 single-tenant installations are not upgraded by changing a flag: create a fresh
 workspace; no legacy records are imported or discarded.
 
-The S2S credential below is needed for deployment credential injection in the
-current manifest even when you are not using Database-backed workflows.
+The S2S credential below is required in both profiles for Database access and
+deployment credential injection. There is no Files-only workflow profile.
 
 ## 2. Create the Adobe project and credentials
 
@@ -80,12 +87,14 @@ current manifest even when you are not using Database-backed workflows.
 - A Workfront account in the intended tenant; customer setup and subscription
   provisioning in multi-tenant mode require a Workfront system administrator.
 - Git, **Node.js 22** and npm. The supported Node range is `>=22 <23`.
-- Adobe I/O CLI **v11 or newer**, with `aio app db` commands available.
+- Adobe I/O CLI **v12**, with `aio app db` commands available. CLI v11+ requires
+  IMS authentication for App Builder deployment.
 
 ### Create the project and workspace
 
 1. Open [Adobe Developer Console](https://developer.adobe.com/console/) and select
-   the **publisher's organization**.
+   the **publisher's organization** (the customer's organization for a
+   self-hosted installation).
 2. Choose **Create project from template**, then **App Builder**. Set a project
    title and app name, keeping **Include Runtime with each workspace** enabled.
 3. Select **Stage**, or create a dedicated development/pilot workspace. Reserve
@@ -105,8 +114,8 @@ on your organization's entitlements; confirm the actual Scopes tab.
 
 | Credential/service | Setup | Used for |
 | --- | --- | --- |
-| OAuth **Web App** user credential | Register the Express callback below; enable the fixed session scopes below | Persistent user sign-in; supplies `OAUTH_WEB_CLIENT_ID` and backend-only `OAUTH_WEB_CLIENT_SECRET` |
-| OAuth **Single Page App** user credential | Register the frontend's redirect and authorization-code + PKCE flow | Access-token-only exchange; supplies `OAUTH_SPA_CLIENT_ID` |
+| OAuth **Web App** user credential | Add the **Adobe Workfront** API with **User Authentication**; register both Express callbacks below and the session scopes | Persistent user sign-in; supplies `OAUTH_WEB_CLIENT_ID` and backend-only `OAUTH_WEB_CLIENT_SECRET` |
+| OAuth **Single Page App** user credential | Add the **Adobe Workfront** API with **User Authentication**; register both callbacks and authorization-code + PKCE | Access-token-only exchange; supplies `OAUTH_SPA_CLIENT_ID` |
 | OAuth **Server-to-Server** credential | Add **App Builder Data Services** for Database access; add **I/O Management API** for provisioning activity logs and authorized deployment/management use | Publisher backend/CLI; supplies the `ADOBE_S2S_*` settings |
 | Adobe I/O Runtime and Files access | Verify Runtime is enabled and Files is available to this workspace | Action execution and private storage |
 
@@ -120,16 +129,28 @@ For persistent Web App sessions, enable this exact user scope set:
 additional_info.roles offline_access additional_info.projectedProductContext profile openid
 ```
 
-Register this redirect URI for the Express SDK:
+Register both redirect URIs on **both** user credentials for the Express SDK:
 
 ```text
 https://express.adobe.com/static/oauth-redirect.html
+https://new.express.adobe.com/static/oauth-redirect.html
 ```
 
-The backend also accepts the exact legacy callback
-`https://new.express.adobe.com/static/oauth-redirect.html`; register it only if
-your frontend uses it. The redirect URI is **not** the Runtime URL or the add-on
-iframe origin. CORS origins are configured separately in step 4.
+For Console's default URL and comma-separated pattern fields, use:
+
+```text
+Default redirect URI:
+https://express.adobe.com/static/oauth-redirect.html
+
+Redirect URI pattern (one line, no spaces):
+https://express\.adobe\.com/static/oauth-redirect\.html,https://new\.express\.adobe\.com/static/oauth-redirect\.html
+```
+
+The SPA requests `openid profile additional_info.projectedProductContext
+additional_info.roles`; the Web App additionally needs `offline_access`.
+Do not use a legacy Workfront-native OAuth app or S2S credential for individual
+Workfront sign-in. The redirect URI is **not** the Runtime URL or add-on iframe
+origin. CORS origins are configured separately in step 4.
 
 After adding APIs, use the S2S credential's **complete updated scope list**, not
 the user OAuth scopes above. Generate fresh tokens after scope changes.
@@ -148,13 +169,24 @@ of shared transcripts, recordings and CI logs.
 ```sh
 git clone https://github.com/hardmanad/ab_expressuraproxy.git
 cd ab_expressuraproxy
+nvm install 22
+nvm use 22
 npm ci
+```
+
+If you do not use nvm, install Node.js 22 separately and omit those two commands.
+This differs from the frontend's Node.js 24. Install/update the CLI if needed,
+then import the fresh export for the intended workspace:
+
+```sh
 npm install -g @adobe/aio-cli
 aio --version
 aio app db --help
+aio auth ctx --set cli
 aio login
-aio app use /secure/local/path/to/your-workspace.json --no-service-sync
+aio app use /secure/local/path/to/your-workspace.json --merge --no-service-sync
 aio where
+aio runtime namespace list --json
 ```
 
 Install the CLI only if it is missing or outdated. `aio login` must use an Adobe
@@ -163,14 +195,22 @@ enough for CLI v11+ deployment. A workspace called Stage still uses Adobe's
 normal production services: **do not set `AIO_CLI_ENV=stage`**.
 
 **Checkpoint:** `aio where` must identify your intended organization, project
-and workspace before proceeding. If this checkout already has local config,
-preserve it and use the [workspace-switching procedure](#updating-and-switching-workspaces)
-instead of overwriting it.
+and workspace. Namespace listing must return exactly that workspace's Runtime
+namespace. `aio where` reads selection metadata; it does not prove the Runtime
+key is valid. Stop on an error or another namespace. Import a fresh, complete
+export from the correct workspace rather than changing only a technical-account
+ID or reusing another workspace's JSON.
 
 The import creates local, ignored `.aio` and `.env` files.
 Keep the CLI-generated `AIO_runtime_namespace`, `AIO_runtime_apihost` and
 `AIO_runtime_auth`; append application settings to the generated environment
 file. **Do not replace it with [`.env.example`](.env.example).**
+
+Avoid stale shell or `.env` overrides such as `WHISK_AUTH` and `WHISK_APIHOST`;
+they can take precedence over the imported Runtime configuration. The Runtime
+auth key is a separate credential, not the S2S client secret. For an existing
+checkout, preserve its private settings and follow
+[Updating and switching workspaces](#updating-and-switching-workspaces).
 
 Restrict access and confirm Git ignores the files without displaying contents:
 
@@ -191,6 +231,7 @@ Replace all placeholders; never put real secrets in tracked files.
 
 ```dotenv
 SERVICE_MODE=multiTenant
+AIO_ims_config_current=cli
 WORKFRONT_HOST=your-tenant.my.workfront.adobe.com
 IMS_ORG_ID=<publisher-24-hex-org-id>@AdobeOrg
 OAUTH_WEB_CLIENT_ID=<web-app-client-id>
@@ -222,12 +263,13 @@ both modes; multi-tenant customer destinations come from verified registrations.
 | Setting | Important rule |
 | --- | --- |
 | `WORKFRONT_HOST` | Hostname only: no `https://`, port, path or trailing slash |
-| `IMS_ORG_ID` | Publisher Adobe org ID, not a Workfront customer ID or numeric Console org ID |
+| `IMS_ORG_ID` | Deployment Adobe org ID; the fixed customer's org for self-hosted. Not a Workfront customer ID or numeric Console org ID |
 | `WORKFRONT_OWNER_NAMESPACE` | For a new installation, use its Runtime namespace. Once data exists, **keep this exact value stable** |
 | The three origin lists | Exact HTTPS add-on **iframe** origins, comma-separated. No paths or trailing slash; use neither the Express parent origin nor a wildcard |
 | `OAUTH_WEB_CLIENT_SECRET` | From the same Web App registration as `OAUTH_WEB_CLIENT_ID`; import does not necessarily populate this app-specific alias |
 | `OAUTH_TOKEN_ENCRYPTION_KEY` | Independently generate 32 random bytes, hex-encoded. Keep stable: it encrypts sessions and multi-tenant subscription secrets |
 | `ADOBE_S2S_*` | From this workspace's S2S credential, never Web App/SPA values. Backend-only, including in CI |
+| `AIO_ims_config_current` | Use `cli` for this guide's interactive deployment login; imported credential contexts may remain present without being selected |
 | `AIO_DB_REGION` | Must be `amer`; other regions supported by Adobe are **not supported by this application** |
 | Legacy deletion settings | Leave **both** empty initially. Multi-tenant subscriptions generate their own per-subscription secrets |
 
@@ -287,6 +329,13 @@ verbose/debug CLI output with credentials loaded. The Database CLI accepts a
 JSON array of secrets; deployment requires the **literal secret string**, which
 is why the function treats these commands differently.
 
+Use `aio_workspace` for the build, deployment, Database and verification commands
+below, not raw `aio app db` or `npm run deploy`. The wrapper runs the installed
+`aio` CLI; npm does not provide another authentication mechanism. Workspace
+selection, Runtime-key authentication, S2S Database authentication and the
+interactive IMS deployment login are separate checks. Having multiple named
+technical-account entries does not select the right S2S credential.
+
 ## 5. Provision the workspace database
 
 **Both profiles.** Self-hosted setup fails closed without verified Database
@@ -335,6 +384,18 @@ separate checks after deployment.
 
 ### Validate and compile
 
+Before the **first deployment to a namespace**, after switching workspaces, or
+after an interrupted deployment, clear local build/deployment tracking:
+
+```sh
+aio_workspace app clean
+```
+
+This only removes local generated build artifacts and deployment-cache files;
+it does not undeploy actions or delete Database, Files, customers or Workfront
+content. Cached action hashes can otherwise skip unchanged actions in the new
+workspace or after a failed deployment. Do this before the build below.
+
 ```sh
 npm run check
 npm test
@@ -357,7 +418,7 @@ configuration but does not deploy or establish live integration readiness.
 ### Deploy the complete application without publishing
 
 ```sh
-aio login
+aio auth ctx --set cli
 aio where
 aio_workspace app deploy --no-publish
 ```
@@ -368,6 +429,12 @@ assets for testing is not authorization to publish or submit to Exchange.
 Plain `npm run deploy` runs `aio app deploy` with its normal defaults; use the
 explicit command above for first-time setup.
 
+Complete any browser login requested by deployment with the authorized Adobe
+business profile and the newly printed login URL. Do **not** combine
+`--force-deploy` with `--no-publish`: CLI v12 rejects that flag combination.
+Use `app clean` followed by normal `--no-publish` deployment when a complete
+rebuild/redeployment is needed.
+
 For later targeted deployments:
 
 ```sh
@@ -377,6 +444,26 @@ aio_workspace app deploy --extension application --no-web-assets --no-publish
 # Publisher API and Experience Shell UI only
 aio_workspace app deploy --extension dx/excshell/1 --no-publish
 ```
+
+Self-hosted installations may use the backend-only command above; publisher
+administration is unsupported in that profile and its policy must stay unset.
+
+After the initial deployment, verify both packages without dumping private
+action defaults:
+
+```sh
+aio_workspace runtime action list expressuraproxy
+aio_workspace runtime action list publisher-admin
+```
+
+Publisher administration requires **both** the private
+`publisher-admin/__secured_api` implementation and web-facing
+`publisher-admin/api` authentication sequence. Only the private implementation
+is not a working public API; do not make it public to bypass the sequence.
+If the sequence is missing, run `aio_workspace app clean`, then the targeted
+publisher deployment above. A build or static-site upload alone is not proof
+that all actions deployed.
+Check the publisher package only when deploying the publisher extension.
 
 Save the action URLs, static-site URL and any developer launch information
 reported by the CLI. The expected backend base URL is:
@@ -397,8 +484,8 @@ not as a standalone sign-in page.
 
 ## 7. Initialize and verify the database schema
 
-**Multi-tenant installations only; run after backend deployment and before
-customer registration.** These are private Runtime actions, invoked by an
+**Both profiles; run after backend deployment and before
+administrator initialization/customer registration.** These are private Runtime actions, invoked by an
 authorized operator using namespace credentials, not browser/web endpoints.
 
 ```sh
@@ -421,6 +508,25 @@ Run and inspect each result before the next command:
 3. **`database-status`** is read-only. Expect `indexesReady: true`, `region:
    "amer"` and no error. It reports `authority: "database"` and
    `cutoverReady: false`; it is **not** a per-connection verification report.
+   Its `remaining` list is a generic checklist; `operator-index-setup` can remain
+   present after successful schema setup. Use `indexesReady` and `missing` to
+   determine index readiness, not that label.
+
+For a fresh self-hosted workspace, these maintenance operations can establish
+the immutable installation marker. Finalize its mode, host, organization and
+ownership namespace before invoking them.
+
+Then run the read-only installation check:
+
+```sh
+# Replace the placeholder with this workspace's exact Runtime namespace.
+aio_workspace runtime action invoke expressuraproxy/installation-preflight \
+  --param expectedNamespace YOUR_RUNTIME_NAMESPACE --result
+```
+
+Require `installationCompatible: true` and `databaseCompatible: true`. A fresh
+workspace normally has zero registered tenants; this verifies infrastructure,
+not a customer's authority, Workfront subscriptions or upload behavior.
 
 An action can return an `error` object even if the CLI invocation itself exits
 successfully. Treat that as failure. Never continue on unverified probe cleanup,
@@ -440,7 +546,10 @@ Files, and must not be bypassed by fabricating a marker.
 
 ## 8. Enable publisher administration
 
-Skip this step if you only need the backend. Leaving administration disabled
+**Multi-tenant only.** Skip this step for `singleTenant` and leave all
+`PUBLISHER_ADMIN_*` settings unset/empty; enabling them fails the fixed-profile
+build. You can also skip it when you only need the multi-tenant backend.
+Leaving administration disabled
 does not bypass customer authentication or prevent backend setup.
 
 1. Deploy once with administration disabled, as above, to obtain the hosted
@@ -454,8 +563,24 @@ does not bypass customer authentication or prevent backend setup.
    PUBLISHER_ADMIN_USERS='[]'
    ```
 
-3. Redeploy the publisher extension with the targeted command in step 6.
-4. Launch it through Experience Cloud using the developer launch flow. For local
+3. Redeploy the publisher API and UI:
+
+   ```sh
+   aio_workspace app deploy --extension dx/excshell/1 --no-publish
+   aio_workspace runtime action list publisher-admin
+   ```
+
+   Confirm the private implementation and public sequence described in step 6.
+4. Launch it **inside Experience Cloud**, using the shell launch URL printed by
+   deployment, not a standalone static-site browser tab. The developer URL has
+   this shape (replace both placeholders):
+
+   ```text
+   https://experience.adobe.com/?devMode=true#/@YOUR_ORG_SLUG/custom-apps/?localDevUrl=https://YOUR_RUNTIME_NAMESPACE.adobeio-static.net/index.html
+   ```
+
+   Use your Experience Cloud organization's URL slug, not its IMS organization
+   ID. For local
    development, `aio_workspace app run --extension dx/excshell/1` provides the
    shell developer URL; if using a local iframe origin, add that exact HTTPS
    origin to the publisher allowlist and redeploy its API. Stop the local runner
@@ -491,21 +616,35 @@ are not proof that all remote cleanup, retention and production gates are met.
 
 ### Configure the separate frontend
 
-In the Express add-on checkout, configure its **public** deployment values:
+Return to the
+[frontend README](https://github.com/hardmanad/express-ura-addon#3-install-and-configure-the-frontend)
+in the separate add-on checkout. It owns Node.js 24 installation, local HTTPS
+testing, Express connection screens, ZIP packaging and private-link upload.
+Provide this **public-only** handoff from the completed backend setup:
 
-```dotenv
-EXPRESS_ADDON_PROXY_BASE_URL=https://<runtime-namespace>.adobeioruntime.net/api/v1/web/expressuraproxy
-EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID=<spa-client-id>
-EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID=<web-app-client-id>
-EXPRESS_ADDON_IMS_ORG_ID=<publisher-org-id>@AdobeOrg
-EXPRESS_ADDON_WORKFRONT_HOST=your-tenant.my.workfront.adobe.com
-```
+| Frontend setting | Backend value |
+| --- | --- |
+| `EXPRESS_ADDON_PROXY_BASE_URL` | Namespaced Runtime package URL ending in `/api/v1/web/expressuraproxy` |
+| `EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID` | `OAUTH_SPA_CLIENT_ID` |
+| `EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID` | `OAUTH_WEB_CLIENT_ID` |
+| `EXPRESS_ADDON_IMS_ORG_ID` | `IMS_ORG_ID` |
+| `EXPRESS_ADDON_WORKFRONT_HOST` | `WORKFRONT_HOST` |
+| `EXPRESS_ADDON_SERVICE_MODE` | `SERVICE_MODE` |
 
 Follow that repository's setup/build instructions and configuration precedence;
 it is not included here. Never copy Runtime authentication, S2S secrets, Web App
 secrets or encryption keys to the frontend. Rebuild/reload it after changes.
 Once its actual hosted iframe origin is known, add it to **all three** backend
-origin lists and rebuild/redeploy the backend before sign-in testing.
+origin lists and rebuild/redeploy the backend before hosted sign-in testing.
+Use the frontend listing's exact origin, not the publisher admin static-site
+origin. Preserve development origins when needed. Direct Files upload CORS is
+separate from action CORS: verify a browser upload from each intended origin;
+follow [the upload guide](WORKFRONT_UPLOADS.md) and Adobe support if the managed
+storage service rejects it. Creating your own Azure account is not part of setup.
+Use the frontend's
+[package/install instructions](https://github.com/hardmanad/express-ura-addon#6-package-and-install-in-express)
+to distribute the Express add-on; App Builder deployment does not perform that
+upload.
 
 ### Multi-tenant: onboard the first customer
 
@@ -576,7 +715,7 @@ See the [fixed contracts and teardown](docs/REFERENCE.md#fixed-installation-cont
 - [ ] Files access, browser staging/CORS, session refresh and worker execution succeed live.
 - [ ] Multi-tenant: connection registration, subscriptions and authenticated deletion delivery are verified.
 - [ ] A test submission and subsequent version/approval operations behave correctly without duplicate provider writes.
-- [ ] Publisher UI is tested inside Experience Cloud for both authorized and denied users.
+- [ ] If enabled in multi-tenant mode, publisher UI is tested inside Experience Cloud for both authorized and denied users.
 - [ ] Runtime timers/rules execute and failures are visible in the configured logs.
 
 The manifest schedules tenant deletion and Database recovery every minute, and
@@ -600,12 +739,38 @@ Publication is a separate, explicitly authorized release step.
 
 ## Updating and switching workspaces
 
-The helper writes `EXPRESS_ADDON_SERVICE_MODE` with the public endpoint and
-OAuth IDs. Same-workspace selection preserves encryption/ownership values.
-Switching clears old S2S aliases rather than reusing another workspace's
-credential. A fixed-mode switch without its new complete Database credential
-fails validation; import/configure that fresh workspace explicitly first.
-The helper never provisions, deploys or publishes.
+For a manually selected destination workspace:
+
+1. Keep a private backup of each workspace's original configuration, encryption
+   key and ownership namespace. Use a fresh export from that exact workspace.
+2. Import without service synchronization and merge application settings:
+
+   ```sh
+   aio app use /secure/path/to/destination-workspace.json --merge --no-service-sync
+   aio where
+   aio runtime namespace list --json
+   ```
+
+3. Reconfigure destination-specific OAuth/S2S aliases, mode, ownership, publisher
+   policy and origins. Import updates Console/Runtime credentials, not every
+   custom application alias. Keep existing installation identities stable;
+   a new workspace does not inherit or migrate another workspace's data.
+4. Redefine `aio_workspace` if using a new terminal, verify/provision that
+   workspace's Database, then run `aio_workspace app clean` before building and
+   deploying with `--no-publish`. Complete schema/preflight and live verification.
+5. Update only the public values in the frontend checkout, then restart or
+   repackage/reinstall it using its README.
+
+This manual procedure is the recommended path for a fresh destination. The
+optional helper below requires an already configured checkout; it is not needed
+to follow this guide.
+
+The optional helper writes `EXPRESS_ADDON_SERVICE_MODE` with the public endpoint
+and OAuth IDs on a compatible same-workspace selection, preserving
+encryption/ownership values. It currently clears S2S aliases before validating a
+different workspace, which can reject the switch before import in either
+profile. **Use the manual procedure above for a new destination**, not the
+helper. It never provisions, deploys or publishes.
 
 ### Read-only installation and Database compatibility preflight
 
@@ -668,8 +833,11 @@ artifact directly through the Runtime action API. Do not run an unfiltered
 
    ```sh
    aio where
-   npm run preflight:deploy -- --namespace 27200-expressuraproxy
+   npm run preflight:deploy -- --namespace YOUR_RUNTIME_NAMESPACE
    ```
+
+   Replace `YOUR_RUNTIME_NAMESPACE` with the exact target namespace throughout
+   this procedure; do not use another installation's namespace.
 
    Use `--create` only if the checker does not yet exist. The helper reads `.env`
    privately (`--env /secure/path/to/Production.env` selects another file), checks
@@ -688,7 +856,7 @@ artifact directly through the Runtime action API. Do not run an unfiltered
    or deploy by itself. The equivalent command without npm is:
 
    ```sh
-   node scripts/deploy-preflight.js --namespace 27200-expressuraproxy
+   node scripts/deploy-preflight.js --namespace YOUR_RUNTIME_NAMESPACE
    ```
 
    A bare ZIP upload through `aio` does not attach the manifest's private S2S
@@ -710,7 +878,7 @@ artifact directly through the Runtime action API. Do not run an unfiltered
 ```sh
 # Replace this example with the target workspace's exact Runtime namespace.
 npm run preflight:installation -- \
-  --param expectedNamespace 27200-expressuraproxy
+  --param expectedNamespace YOUR_RUNTIME_NAMESPACE
 ```
 
 The explicit namespace must match both the executing Runtime namespace and the
@@ -783,38 +951,71 @@ erasure: verify Database/Files resource ownership, retention and deletion behavi
 with current Adobe documentation/support, and perform any separately required
 resource cleanup. No project deletion or live cleanup was performed by this change.
 
+### Isolated local workspace files
+
+To refresh existing per-workspace configuration without merging credentials from
+another workspace, run:
+
+```sh
+npm run workspace:backups -- \
+  expressuraproxy-27200-Production.json \
+  expressuraproxy-27200-MultitenantStage.json \
+  expressuraproxy-27200-Stage.json
+```
+
+The generator replaces `.aio.<workspace>.backup` and `.env.<workspace>.backup`
+for each export. Existing pairs are required: each environment keeps its own
+service mode, encryption key, ownership namespace, origins, publisher policy and
+other supported application settings from `.env.example`. Adobe credentials,
+Runtime settings and credential aliases are regenerated from that workspace's
+export. Only its credential contexts are included; cached tokens, other
+workspaces' contexts and unsupported variables are not copied.
+
+All exports must belong to the same project, and the saved environment's Runtime
+namespace must match its export. All pairs are validated before writing.
+Original files are saved in a private, ignored `.env.workspace-recovery-*`
+directory; retain these for recovery. Generated files have owner-only permissions.
+The active `.aio` and `.env`, CLI login/global selection, frontend configuration
+and deployed resources are unchanged. This is not a new-installation bootstrap.
+
+To select a pair, copy **both** files (replace `Production` as appropriate):
+
+```sh
+cp .aio.Production.backup .aio
+cp .env.Production.backup .env
+chmod 600 .aio .env
+aio app console where --json
+```
+
+Use `aio app console where` to inspect the local pair: `aio where` reports the
+global Console selection, which copying these files does not update.
+Copying keeps the saved pair separate from changes the CLI makes to active files.
+Do not use these copy commands if the active files are symlinks: `cp` follows
+destination symlinks. Save any active configuration changes before switching.
+Do not `source` the environment file. Continue to use `aio_workspace` above,
+including its Database-specific secret encoding. Check for inherited shell
+credential/Runtime overrides, verify the Runtime namespace, align the frontend
+with the selected backend, and clean/rebuild before deploying; switching files
+does not switch existing build output or provision Database.
+
 ### Canonical development and release handoff
 
-Use one source tree per repository and treat `main` as the intended canonical
-development branch. Changes remain on the integration branch until paired
-frontend/backend validation and **separate release/branch approval**. Inspect
-ancestry and use a non-destructive fast-forward or normal merge; never reset or
-force-push divergent work. Old mode/production branches are historical references.
+Use one source tree per repository and reviewed, compatible frontend/backend
+revisions. Select the service mode with configuration, not mode-named branches.
+Checking out another revision does not select a Console workspace or replace
+ignored `.aio`/`.env` files. Release and branch changes require separate approval.
 Before public release review tracked files, generated bundles **and Git history**
 for private credentials, exports, customer data and logs without printing values.
 Do not publish, change visibility, delete branches or deploy as an implicit setup step.
 
 - **Same workspace:** preserve the encryption key and ownership namespace, update
   configuration as needed, validate, rebuild/redeploy, and verify schema changes.
-- **Another workspace in the same project:** the existing
-  [workspace helper](scripts/use-workspace.js) requires an already configured
-  checkout and a compatible separate Express frontend. It is **not** the fresh
-  clone bootstrap:
-
-  ```sh
-  npm run workspace:use -- expressuraproxy-PROJECT_ID-MultitenantStage.json \
-    --frontend /absolute/path/to/express-ura --mode multiTenant
-  ```
-
-  Unlike the initial import, this helper requires the export **inside the
-  checkout and Git-ignored**. Use the real downloaded filename: the
-  `expressuraproxy-*-Stage.json`, `expressuraproxy-*-MultitenantStage.json` and
-  `expressuraproxy-*-Production.json` patterns are already ignored. For a different
-  name, add an exact entry to local `.git/info/exclude` first and verify with
-  `git check-ignore`. It verifies the same project, imports
-  without service synchronization, preserves private backups, maps Web/SPA
-  credentials and updates public frontend settings. Switching generates a
-  separate encryption key/ownership namespace; it does not migrate stored data.
+- **Another workspace in the same project:** use the manual import/configure
+  procedure above, preserving the original workspace's private configuration.
+  The [workspace helper](scripts/use-workspace.js) is not a fresh-clone or
+  new-destination bootstrap; its current S2S validation limitation is described
+  above. Do not copy private workspace exports into the frontend to automate
+  this handoff.
 - **A different Console project:** use a separate clone and this fresh-install
   guide; the workspace helper rejects cross-project switches.
 
@@ -830,6 +1031,8 @@ destination configuration is coherent. See
 | --- | --- |
 | App Builder template or required API is unavailable | Correct Console org, entitlement, role and API availability; resolve access before proceeding |
 | CLI rejects deployment despite Runtime credentials | Run `aio login` with an authorized account, then `aio where` |
+| `aio where` is correct but namespace listing returns 401 | The selection metadata is not an authentication check. Verify the imported Runtime key/endpoint, remove stale `WHISK_*` overrides and reimport a fresh export from that exact workspace; do not substitute an S2S secret or recreate storage |
+| Database provisioning says the technical account belongs to another namespace | Correct the destination's `ADOBE_S2S_*` values and use `aio_workspace`; editing only a named technical-account ID does not change the token's identity |
 | Missing `IMS_OAUTH_S2S_*` during build/deploy | Use the `aio_workspace` function; app-specific `ADOBE_S2S_*` aliases alone do not configure CLI credential injection |
 | Database authentication/binding failure | Same-workspace S2S credential, complete scopes, Data Services API, publisher org, Runtime namespace and `amer`; refresh tokens after API changes |
 | Provisioning reports HTTP 403 while the Database exists | Check `status` before retrying; I/O Management API / `adobeio_api` may be missing for activity logging |
@@ -839,6 +1042,8 @@ destination configuration is coherent. See
 | Sign-in succeeds but requests fail | Adobe login does not imply Workfront access; verify customer/organization/session and readiness errors |
 | Browser CORS failure | Exact iframe origins in the correct independent allowlists; redeploy after changes; never remove authentication to test |
 | Publisher UI denies everyone | Configure org/origin, bootstrap verified identity with `[]`, then redeploy an explicit permission policy |
+| Publisher UI says the access service could not be reached; `/publisher-admin/api/access` returns 404 | Verify `publisher-admin/api` exists as well as `__secured_api`; clear local cache with `aio_workspace app clean`, then redeploy `--extension dx/excshell/1 --no-publish`. Do not expose the private implementation or reset customer storage |
+| CLI rejects `--no-publish` with `--force-deploy` | Omit `--force-deploy`; use `app clean` before a normal nonpublishing deployment |
 | Publisher UI returns HTML 502/503/504 | Check delivery gateway and direct Runtime URL; do not change the allowlist to mask an upstream outage |
 | Private action invocation exits successfully but setup failed | Inspect the returned `error` object, not just the CLI exit code |
 
