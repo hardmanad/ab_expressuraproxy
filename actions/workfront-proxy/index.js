@@ -71,7 +71,7 @@ function checkRequest (params, config) {
     checkOrganization(headers, config)
     throw error
   }
-  if (!['diagnoseSignIn', 'listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenantOrganization', 'connectTenant', 'provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions',
+  if (!['setupFixed', 'connectFixed', 'getFixedSetupStatus', 'getFixedCleanup', 'startFixedCleanup', 'continueFixedCleanup', 'diagnoseSignIn', 'listTenantOrganizations', 'checkTenantSetup', 'registerTenantConnection', 'connectTenantOrganization', 'connectTenant', 'provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions',
     'getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(body.operation)) checkOrganization(headers, config)
   return validateInput(body, config)
 }
@@ -309,8 +309,41 @@ function createAction (config, dependencies = {}) {
     try {
       input = await time('request.validate', () => checkRequest(params, config))
       setTimingContext({ requestId, ...input })
+      if (input && dependencies.enforceInstallation && serviceMode(config) === 'multiTenant') {
+        await require('../fixed-installation').assertInstallation(config, dependencies)
+      }
       if (input === null) {
         result = response(200, { requestId }, headers.origin, config)
+      } else if (require('../service-profile').fixed(config) &&
+          ['setupFixed', 'connectFixed', 'getFixedSetupStatus', 'getFixedCleanup', 'startFixedCleanup', 'continueFixedCleanup'].includes(input.operation)) {
+        const installation = require('../fixed-installation')
+        await installation.assertInstallation(config, dependencies, { allowIncomplete: true })
+        if (headers['x-gw-ims-org-id'] !== undefined && headers['x-gw-ims-org-id'] !== config.imsOrg) {
+          throw new ProxyError(403, 'FIXED_BINDING_MISMATCH', 'The selected organization does not match this installation.')
+        }
+        const binding = await verifyWorkfrontIdentity(headers, config.host, config, setupServices,
+          input.operation === 'setupFixed' || input.operation.endsWith('Cleanup'))
+        require('../service-profile').assertFixedBinding(config, binding)
+        let data
+        if (input.operation === 'getFixedSetupStatus') {
+          const { saved } = await installation.assertInstallation(config, dependencies, { allowIncomplete: true })
+          data = { serviceMode: 'singleTenant', workfrontHost: config.host, imsOrgId: config.imsOrg,
+            ready: saved?.data.state === 'ready', isAdmin: binding.isAdmin }
+        } else if (input.operation.endsWith('Cleanup')) {
+          data = await require('../fixed-installation-cleanup').execute(config, binding, input,
+            setupServices.session?.sessionID, { ...dependencies, fetch })
+        } else {
+          if (input.operation === 'connectFixed') await installation.assertInstallation(config, dependencies)
+          const connection = input.operation === 'setupFixed'
+            ? await installation.setupFixed(config, binding, setupServices.session?.sessionID,
+              dependencies.subscriptionKey ?? params.OAUTH_TOKEN_ENCRYPTION_KEY, { ...dependencies, fetch })
+            : await findTenantConnection(binding.organizationId, config, dependencies)
+          assertRegisteredBinding(connection, binding)
+          await installation.assertInstallation(config, dependencies, { connection })
+          await require('../database/routing').withSelectedRepository(config, connection, dependencies, () => {})
+          data = { serviceMode: 'singleTenant', registered: true, ...tenantDescriptor(connection) }
+        }
+        result = response(200, { requestId, data }, headers.origin, config)
       } else if (['getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(input.operation)) {
         const destructive = input.operation !== 'getTenantDeletionContext'
         const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, destructive)
@@ -345,10 +378,13 @@ function createAction (config, dependencies = {}) {
         const data = await checkTenantSetup(headers, input.host, config, setupServices)
         result = response(200, { requestId, data }, headers.origin, config)
       } else if (['provisionTenantSubscriptions', 'checkTenantSubscriptionHealth', 'repairTenantSubscriptions'].includes(input.operation)) {
-        const binding = await verifyWorkfrontIdentity(headers, input.host, config, setupServices, true)
+        const fixed = serviceMode(config) === 'singleTenant'
+        if (fixed) await require('../fixed-installation').assertInstallation(config, dependencies)
+        const binding = await verifyWorkfrontIdentity(headers, fixed ? config.host : input.host, config, setupServices, true)
+        if (fixed) require('../service-profile').assertFixedBinding(config, binding)
         const connection = await findTenantConnection(binding.organizationId, config, dependencies)
         assertRegisteredBinding(connection, binding)
-        if (input.operation !== 'provisionTenantSubscriptions' &&
+        if (!fixed && input.operation !== 'provisionTenantSubscriptions' &&
             (input.tenantId !== connection.tenantId || input.connectionId !== connection.connectionId)) {
           throw new ProxyError(409, 'TENANT_CONNECTION_CHANGED', 'The administrator operation does not match the current tenant connection. Refresh the connected account.')
         }
@@ -395,7 +431,14 @@ function createAction (config, dependencies = {}) {
           organizationAccess: data.organizationAccess.status, workfrontAccess: data.workfrontAccess.status
         }))
         result = response(200, { requestId, data }, headers.origin, config)
-      } else if (serviceMode(config) === 'multiTenant') {
+      } else if (require('../service-profile').sharedEngine(config)) {
+        if (serviceMode(config) === 'singleTenant') {
+          await require('../fixed-installation').assertInstallation(config, dependencies)
+          tenantToken(headers)
+          if (require('./reconnection').OPERATIONS.includes(input.operation)) {
+            throw new ProxyError(403, 'PUBLISHER_OPERATION_NOT_ALLOWED', 'Organization reconnection is not supported by fixed installations.')
+          }
+        }
         const roleAware = ['getTenantSubscriptionStatus', 'getTenantSubscriptionHealth'].includes(input.operation)
         const context = await resolveWorkfrontTenant(headers, config, dependencies, setupServices, roleAware)
         if (input.operation === 'getTenantContext') {
@@ -415,10 +458,10 @@ function createAction (config, dependencies = {}) {
             throw new ProxyError(403, 'WORKFRONT_ADMIN_REQUIRED', 'A Workfront system administrator is required to read subscription health.')
           }
           if (input.operation === 'getTenantSubscriptionStatus') {
-            const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ??
+            const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ?? dependencies.files ?? dependencies.registryFiles ??
               await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
             const store = dependencies.subscriptionStore ??
-              new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
+              new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch ?? dependencies.storageFetch ?? dependencies.registryFetch)
             let health
             if (isAdmin) {
               try {
@@ -444,8 +487,7 @@ function createAction (config, dependencies = {}) {
           }
         } else if (input.operation === 'getTenantDeletionEvidence') {
           const data = await require('../database/routing').withSelectedStore(config, context, dependencies, store =>
-            store ? require('../database/events').deletionEvidence(store.repository, context, input.receipts)
-              : require('../workfront-deletions/processing').tenantDeletionEvidence(config, context, input.receipts, dependencies))
+            require('../database/events').deletionEvidence(store.repository, context, input.receipts))
           result = response(200, { requestId, data }, headers.origin, config)
         } else if (input.operation === 'getTenantSubmissionContext') {
           const readiness = await require('../tenant-readiness').tenantReadiness(config, context, dependencies)
@@ -580,8 +622,9 @@ function createAction (config, dependencies = {}) {
 
 exports.main = params => {
   const config = require('./config.json')
+  config.serviceMode ??= 'singleTenant'
   const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config)
-  return createAction(config, { databaseSession })(clean)
+  return createAction(config, { databaseSession, enforceInstallation: true })(clean)
 }
 exports.createAction = createAction
 exports.createIdentityServices = createIdentityServices

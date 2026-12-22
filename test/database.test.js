@@ -129,14 +129,12 @@ function connectionHarness (client = harness().client) {
 
 test('database aliases produce only non-secret workspace binding and never select a new authoritative store', () => {
   const prepared = prepareConfiguration(environment)
-  assert.equal(prepared.database.authority, 'files')
+  assert.equal(prepared.database.authority, 'database')
   assert.equal(prepared.database.region, 'amer')
   assert.equal(prepared.database.namespace, environment.AIO_runtime_namespace)
   assert.ok(!JSON.stringify(prepared).includes(environment.ADOBE_S2S_CLIENT_SECRET))
   assert.ok(!JSON.stringify(prepared['workfront-proxy']).includes(environment.ADOBE_S2S_CLIENT_ID))
-  assert.deepEqual(prepareDatabaseConfiguration({ ...environment, SERVICE_MODE: 'singleTenant' }), {
-    serviceMode: 'singleTenant', configured: false, authority: 'files', region: 'amer'
-  })
+  assert.equal(prepareDatabaseConfiguration({ ...environment, SERVICE_MODE: 'singleTenant' }).configured, true)
   for (const region of ['emea', 'aus', '', undefined]) {
     assert.throws(() => prepareDatabaseConfiguration({ ...environment, AIO_DB_REGION: region }), { code: 'DATABASE_CONFIGURATION_INVALID' })
   }
@@ -270,7 +268,7 @@ test('index setup is explicit, independently scoped, non-TTL and read-only statu
   const before = h.calls.length
   const status = await createAction(config, connectionHarness(h.client).dependencies)({ ...environment, operation: 'status' })
   assert.equal(status.indexesReady, true)
-  assert.equal(status.authority, 'files')
+  assert.equal(status.authority, 'database')
   assert.equal(status.cutoverReady, false)
   assert.deepEqual(h.calls.slice(before), ['close'])
   await assert.rejects(createAction(config)({ operation: 'provision' }), { code: 'DATABASE_OPERATION_NOT_ALLOWED' })

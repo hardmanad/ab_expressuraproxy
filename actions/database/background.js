@@ -11,6 +11,9 @@ const { runScheduledJob } = require('../scheduled-job')
 async function runSweep (config, client, dependencies = {}) {
   const logger = dependencies.logger ?? createLogger('database-background', { level: 'debug' })
   const files = dependencies.files ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
+  if (require('../service-profile').fixed(config) || dependencies.enforceInstallation) {
+    await require('../fixed-installation').assertInstallation(config, { ...dependencies, files }, { allowIncomplete: true })
+  }
   const registry = dependencies.registry ?? new TenantRegistry(config, files, dependencies.fetch)
   const environment = createHash('sha256').update(config.ownerNamespace).digest('hex')
   const eligible = { environment, sweepAfter: { $lte: Date.now() }, sweepQuarantined: false }
@@ -87,7 +90,8 @@ async function runSweep (config, client, dependencies = {}) {
             }
             return
           }
-          if (context.state !== 'active') {
+          if (context.state !== 'active' &&
+              !(require('../service-profile').fixed(config) && ['event', 'outbox'].includes(kind))) {
             if (kind === 'unrelated') { result.paused++; return }
             if (kind === 'event') {
               const current = await repository.read('events', row.key)
@@ -245,4 +249,4 @@ function createAction (config, dependencies = {}) {
 
 exports.runSweep = runSweep
 exports.createAction = createAction
-exports.main = params => createAction()(params)
+exports.main = params => createAction(undefined, { enforceInstallation: true })(params)

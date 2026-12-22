@@ -84,8 +84,18 @@ function assertRegisteredBinding (connection, binding) {
 }
 
 async function resolveWorkfrontTenant (headers, config, dependencies, identity, requireIdentity = false) {
+  if (require('../service-profile').fixed(config)) {
+    await require('../fixed-installation').assertInstallation(config, dependencies)
+    require('../tenancy').tenantToken(headers)
+  }
   if (!requireIdentity && Object.hasOwn(dependencies, 'verifyTenantPrincipal')) {
-    return resolveTenantContext(headers, config, dependencies)
+    const context = await resolveTenantContext(headers, config, dependencies)
+    if (require('../service-profile').fixed(config)) {
+      require('../service-profile').assertFixedBinding(config, context)
+      await require('../fixed-installation').assertInstallation(config, dependencies, { connection: context })
+      await require('../database/routing').withSelectedRepository(config, context, dependencies, () => {})
+    }
+    return context
   }
   let connection
   const context = await resolveTenantContext(headers, config, {
@@ -102,6 +112,11 @@ async function resolveWorkfrontTenant (headers, config, dependencies, identity, 
     },
     findActiveConnection: async () => connection
   })
+  if (require('../service-profile').fixed(config)) {
+    require('../service-profile').assertFixedBinding(config, context)
+    await require('../fixed-installation').assertInstallation(config, dependencies, { connection: context })
+    await require('../database/routing').withSelectedRepository(config, context, dependencies, () => {})
+  }
   return requireIdentity ? Object.freeze({ ...context, connection }) : context
 }
 
@@ -120,9 +135,10 @@ async function registerWorkfrontConnection (config, binding, dependencies) {
 }
 
 async function provisionWorkfrontConnection (config, connection, sessionId, key, dependencies, mode = 'provision') {
-  const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ??
+  const files = dependencies.subscriptionStore ? undefined : dependencies.subscriptionFiles ?? dependencies.files ?? dependencies.registryFiles ??
     await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
-  const store = dependencies.subscriptionStore ?? new TenantSubscriptionStore(config, files, dependencies.subscriptionFetch)
+  const store = dependencies.subscriptionStore ?? new TenantSubscriptionStore(config, files,
+    dependencies.subscriptionFetch ?? dependencies.storageFetch ?? dependencies.registryFetch)
   return (dependencies.provisionSubscriptions ?? provisionSubscriptions)(config, connection, sessionId, {
     store, key, fetch: dependencies.fetch ?? globalThis.fetch
   }, mode)

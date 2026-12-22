@@ -14,7 +14,7 @@ const blocked = () => new ProxyError(503, 'DATABASE_CUTOVER_REQUIRED', 'This con
 class DatabaseTenantWorkflowStore extends TenantUploadStore {
   constructor (config, context, repository, files, fetch) {
     super(config, context, files, fetch)
-    if (config.serviceMode !== 'multiTenant' || !HASH.test(context.owner ?? '') ||
+    if (!require('../service-profile').sharedEngine(config) || !HASH.test(context.owner ?? '') ||
         JSON.stringify(repository?.scope) !== JSON.stringify(scopeOf(config, context))) throw invalid()
     this.repository = repository
     this.registry = repository.registry
@@ -400,7 +400,7 @@ class DatabaseTenantWorkflowStore extends TenantUploadStore {
 }
 
 async function createDatabaseTenantWorkflowStore (config, context, dependencies) {
-  if (config.serviceMode !== 'multiTenant') throw blocked()
+  if (!require('../service-profile').sharedEngine(config)) throw blocked()
   const { TenantMetadataRepository } = require('./repository')
   const { inspectIndexes } = require('./schema')
   const { TenantRegistry } = require('../tenant-registry')

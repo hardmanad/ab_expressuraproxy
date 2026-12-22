@@ -149,6 +149,21 @@ function parameters (value, label) {
 }
 
 function validateInput (input, config, internal = false) {
+  if (config.serviceMode === 'singleTenant' && input.tokenType !== undefined && input.tokenType !== 'Bearer') {
+    throw new ProxyError(400, 'UNSUPPORTED_OPERATION', 'Fixed installations support individual OAuth Bearer grants only.')
+  }
+  if (['setupFixed', 'connectFixed', 'getFixedSetupStatus', 'getFixedCleanup', 'startFixedCleanup', 'continueFixedCleanup'].includes(input.operation)) {
+    if (serviceMode(config) !== 'singleTenant') invalid('Fixed installation operations require the self-hosted profile.')
+    const fields = ['operation', ...(input.operation === 'startFixedCleanup' ? ['idempotencyKey']
+      : input.operation === 'continueFixedCleanup' ? ['jobId'] : [])]
+    if (Object.keys(input).length !== fields.length || Object.keys(input).some(key => !fields.includes(key)) ||
+        (fields.includes('revision') && !/^[a-f0-9]{64}$/.test(input.revision ?? '')) ||
+        (fields.includes('idempotencyKey') && !require('./storage').UUID.test(input.idempotencyKey ?? '')) ||
+        (fields.includes('jobId') && !require('./storage').UUID.test(input.jobId ?? ''))) {
+      invalid('Supply only the documented fixed operation and cleanup job fields; host and binding overrides are forbidden.')
+    }
+    return input
+  }
   if (['getTenantDeletionContext', 'startTenantDeletion', 'continueTenantDeletion'].includes(input.operation)) {
     if (serviceMode(config) !== 'multiTenant') throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'Organization deletion requires multiTenant mode.')
     const fields = ['operation', 'host', ...(input.operation === 'startTenantDeletion'
@@ -168,6 +183,10 @@ function validateInput (input, config, internal = false) {
     return input
   }
   if (['checkTenantSubscriptionHealth', 'repairTenantSubscriptions'].includes(input.operation)) {
+    if (serviceMode(config) === 'singleTenant') {
+      if (Object.keys(input).length !== 1) invalid('Fixed subscription management accepts only operation.')
+      return input
+    }
     if (serviceMode(config) !== 'multiTenant') throw new ProxyError(409, 'MULTITENANT_MODE_REQUIRED', 'Tenant subscription health requires multiTenant mode.')
     if (Object.keys(input).some(key => !['operation', 'host', 'tenantId', 'connectionId'].includes(key)) ||
         !require('../tenant-registry').WORKFRONT_HOST.test(input.host ?? '') ||
@@ -197,7 +216,7 @@ function validateInput (input, config, internal = false) {
     if (serviceMode(config) !== 'multiTenant') invalid('Reconnection is available only for registered tenant connections.')
     return require('./reconnection').validate(input)
   }
-  if (['getTenantContext', 'getTenantSubmissionContext', 'getTenantSubscriptionHealth', 'getTenantSubscriptionStatus'].includes(input.operation) && serviceMode(config) === 'multiTenant') {
+  if (['getTenantContext', 'getTenantSubmissionContext', 'getTenantSubscriptionHealth', 'getTenantSubscriptionStatus'].includes(input.operation) && require('../service-profile').sharedEngine(config)) {
     const concurrency = ['getTenantContext', 'getTenantSubmissionContext'].includes(input.operation) && input.includeUploadConcurrency !== undefined
     const attachment = input.operation === 'getTenantSubmissionContext' && input.includeWorkerAttachment !== undefined
     const inline = input.operation === 'getTenantSubmissionContext' && input.includeInlineUpload !== undefined
@@ -210,7 +229,7 @@ function validateInput (input, config, internal = false) {
     }
     return input
   }
-  if (input.operation === 'getTenantDeletionEvidence' && serviceMode(config) === 'multiTenant') {
+  if (input.operation === 'getTenantDeletionEvidence' && require('../service-profile').sharedEngine(config)) {
     if (Object.keys(input).some(key => !['operation', 'receipts'].includes(key)) ||
         !Array.isArray(input.receipts) || !input.receipts.length || input.receipts.length > 20 ||
         input.receipts.some(item => !object(item) ||
@@ -222,7 +241,7 @@ function validateInput (input, config, internal = false) {
     }
     return input
   }
-  if (input.operation === 'attachTenantDocument' && serviceMode(config) === 'multiTenant') {
+  if (input.operation === 'attachTenantDocument' && require('../service-profile').sharedEngine(config)) {
     if (Object.keys(input).some(key => !['operation', 'uploadId', 'projectId'].includes(key)) ||
         !require('./storage').UUID.test(input.uploadId ?? '') || !/^[a-fA-F0-9]{32}$/.test(input.projectId ?? '')) {
       invalid('Attachment requires only the tenant upload UUID and Workfront project ID.')
@@ -245,18 +264,18 @@ function validateInput (input, config, internal = false) {
     }, { ...config, version: ESM_API_VERSION })
   }
   if (require('./versioning').OPERATIONS.includes(input.operation)) {
-    return serviceMode(config) === 'multiTenant' && require('../tenant-readiness').enabled(config)
+    return require('../service-profile').sharedEngine(config) && require('../tenant-readiness').enabled(config)
       ? require('./tenant-versioning').validateTenantInput(input)
       : require('./versioning').validate(input)
   }
   if (input.operation === 'getDeletionStatus') return require('../workfront-deletions/validation').validateLookup(input)
-  if (input.operation === 'uploadInline' && serviceMode(config) !== 'multiTenant') {
+  if (input.operation === 'uploadInline' && !require('../service-profile').sharedEngine(config)) {
     throw new ProxyError(400, 'UNSUPPORTED_OPERATION', 'Inline uploads require the tenant-scoped submission service.')
   }
   if (UPLOAD_OPERATIONS.includes(input.operation)) {
     const allowed = {
       prepareUpload: ['operation', 'fileName', 'contentType', 'sizeBytes', 'submissionId',
-        ...(serviceMode(config) === 'multiTenant' ? ['attachment'] : [])],
+        ...(require('../service-profile').sharedEngine(config) ? ['attachment'] : [])],
       refreshUpload: ['operation', 'uploadId'],
       finishUpload: ['operation', 'tokenType', 'uploadId', 'transferId'],
       getUploadStatus: ['operation', 'jobId'],

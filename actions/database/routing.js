@@ -35,6 +35,9 @@ function runtimeInputs (params, config, privateAction = false) {
 
 async function selection (config, context, dependencies = {}) {
   dependencies.signal?.throwIfAborted()
+  if (require('../service-profile').fixed(config)) {
+    await require('../fixed-installation').assertInstallation(config, dependencies, { allowIncomplete: true, connection: context })
+  }
   const files = dependencies.files ?? dependencies.registryFiles ?? dependencies.store?.files ??
     await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
   const baseFetch = dependencies.storageFetch ?? dependencies.registryFetch ?? dependencies.fetch ?? globalThis.fetch
@@ -42,18 +45,16 @@ async function selection (config, context, dependencies = {}) {
     dependencies.signal.throwIfAborted()
     return baseFetch(url, { ...options, signal: dependencies.signal })
   } : baseFetch
-  const ledger = dependencies.legacyStore ?? dependencies.store ?? new TenantUploadStore(config, context, files, fetch)
-  const marker = (await ledger.read()).data.migration
+  const marker = (await new TenantUploadStore(config, context, files, fetch).readAuthority()).marker
   dependencies.signal?.throwIfAborted()
   if (marker?.phase === 'fenced') {
-    throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'This connection is fenced for migration. Retry only after migration is reconciled.')
+    throw new ProxyError(503, 'DATABASE_CUTOVER_REQUIRED', 'This connection has no completed Database authority. Legacy Files tracking is not supported.')
   }
-  return { files, fetch, marker, ledger }
+  return { files, fetch, marker }
 }
 
 async function withSelectedStore (config, context, dependencies, callback) {
   return withSelectedRepository(config, context, dependencies, (repository, selected) => {
-    if (!repository) return callback(null, selected)
     const store = new (require('./workflows').DatabaseTenantWorkflowStore)(
       config, context, repository, selected.files, selected.fetch)
     return callback(store, selected)
@@ -62,7 +63,9 @@ async function withSelectedStore (config, context, dependencies, callback) {
 
 async function withSelectedRepository (config, context, dependencies, callback) {
   const selected = await time('storage.select', () => selection(config, context, dependencies))
-  if (!selected.marker) return callback(null, selected)
+  if (!selected.marker) {
+    throw new ProxyError(503, 'DATABASE_CUTOVER_REQUIRED', 'This connection requires verified Database authority. Legacy Files tracking is not supported.')
+  }
   const session = dependencies.databaseSession
   if (typeof session !== 'function') {
     throw new ProxyError(503, 'DATABASE_UNAVAILABLE', 'This connection uses Database storage; Files fallback is forbidden.')
@@ -86,7 +89,7 @@ async function withSelectedUploads (config, context, dependencies, callback) {
   if (dependencies.tenantUploads) return callback(dependencies.tenantUploads)
   return withSelectedStore(config, context, dependencies, (store, selected) => callback(
     require('../workfront-proxy/tenant-uploads').createTenantUploadService(config, context,
-      { ...dependencies, files: selected.files, storageFetch: selected.fetch, ...(store ? { store } : {}) })
+      { ...dependencies, files: selected.files, storageFetch: selected.fetch, store })
   ))
 }
 

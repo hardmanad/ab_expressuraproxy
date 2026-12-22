@@ -54,18 +54,27 @@ function checkRequest (params, config, headers) {
     resumeTenant: ['operation', 'host', 'sessionId'],
     disconnectTenant: ['operation', 'host', 'sessionId']
   }
+  Object.assign(fields, {
+    setupFixed: ['operation', 'code', 'codeVerifier', 'redirectUri'],
+    exchangeFixed: ['operation', 'code', 'codeVerifier', 'redirectUri'],
+    resumeFixed: ['operation', 'sessionId'],
+    disconnectFixed: ['operation', 'sessionId']
+  })
   if (typeof input.operation !== 'string' || !Object.hasOwn(fields, input.operation) ||
       Object.keys(input).some(key => !fields[input.operation].includes(key)) ||
-      (['exchange', 'exchangeTenant', 'setupTenant'].includes(input.operation)
+      (['exchange', 'exchangeTenant', 'setupTenant', 'exchangeFixed', 'setupFixed'].includes(input.operation)
         ? typeof input.code !== 'string' || !/^[^\s\u0000-\u001f\u007f]{1,4096}$/.test(input.code) ||
           typeof input.codeVerifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier) || !REDIRECTS.has(input.redirectUri)
         : typeof input.sessionId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.sessionId))) {
     throw new ProxyError(400, 'INVALID_INPUT', 'Supply exactly the documented exchange, resume or disconnect fields.')
   }
   const tenant = input.operation.endsWith('Tenant')
-  if ((serviceMode(config) === 'multiTenant') !== tenant) {
+  const fixed = input.operation.endsWith('Fixed')
+  if ((serviceMode(config) === 'multiTenant' && !tenant) || (config.serviceMode === 'singleTenant' && !fixed) ||
+      (config.serviceMode === undefined && (tenant || fixed))) {
     throw new ProxyError(503, 'TENANT_SESSION_UNAVAILABLE', 'Use the session operations for this service profile. Legacy sessions cannot be used as tenant sessions.')
   }
+  if (fixed) require('../service-profile').validateFixedConfiguration(config.tenantSetup ?? config)
   if (tenant && (typeof input.host !== 'string' || !WORKFRONT_HOST.test(input.host))) {
     throw new ProxyError(400, 'INVALID_INPUT', 'Supply the canonical registered Workfront hostname, without a URL, port or path.')
   }
@@ -127,6 +136,7 @@ exports.validateConfig = validateConfig
 exports.createAction = createAction
 exports.main = params => {
   const config = require('./config.json')
+  config.serviceMode ??= 'singleTenant'
   const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config.tenantSetup ?? config)
-  return createAction(config, { databaseSession })(clean)
+  return createAction(config, { databaseSession, enforceInstallation: true })(clean)
 }

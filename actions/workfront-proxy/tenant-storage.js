@@ -1,11 +1,10 @@
 const { createHash } = require('node:crypto')
 const { UploadStore, UUID } = require('./storage')
 const { ProxyError, validWorkerAttachment } = require('./validation')
-const { connectionIsValid, TenantRegistry, validOffboardingFence, METADATA_WRITE_ATTEMPTS } = require('../tenant-registry')
+const { connectionIsValid, TenantRegistry } = require('../tenant-registry')
 const { readBody } = require('../approval-proxy/transport')
-const { validMigration } = require('../database/markers')
+const { validAuthorityMarker } = require('../database/markers')
 
-const MAX_INTENTS = 256
 const MAX_BYTES = 512 * 1024
 const HASH = /^[a-f0-9]{64}$/
 const ID = /^[a-fA-F0-9]{32}$/
@@ -59,10 +58,6 @@ class TenantUploadStore extends UploadStore {
     return `${this.prefix}objects/${id}/${kind}`
   }
 
-  empty () {
-    return { version: 1, scope: { ...this.scope }, uploads: [], intents: [] }
-  }
-
   async request (...args) {
     try {
       return await super.request(...args)
@@ -73,12 +68,10 @@ class TenantUploadStore extends UploadStore {
   }
 
   validate (data) {
-    if (!only(data, ['version', 'scope', 'uploads', 'intents', 'versioning', 'offboarding', 'migration']) || data.version !== 1 ||
-        (data.migration !== undefined && !validMigration(data.migration)) ||
-        (data.offboarding !== undefined && !validOffboardingFence(data.offboarding)) ||
+    if (!only(data, ['version', 'scope', 'uploads', 'intents']) || data.version !== 1 ||
         JSON.stringify(data.scope) !== JSON.stringify(this.scope) ||
-        !Array.isArray(data.uploads) || data.uploads.length > 50 ||
-        !Array.isArray(data.intents) || data.intents.length > MAX_INTENTS ||
+        !Array.isArray(data.uploads) || data.uploads.length > 1 ||
+        !Array.isArray(data.intents) || data.intents.length !== 1 ||
         new Set(data.uploads.map(item => item?.uploadId)).size !== data.uploads.length ||
         new Set(data.intents.map(item => item?.uploadId)).size !== data.intents.length ||
         new Set(data.intents.map(item => item?.owner + ':' + item?.submissionId)).size !== data.intents.length) throw invalid()
@@ -146,7 +139,6 @@ class TenantUploadStore extends UploadStore {
       if (!intent || intent.owner !== item.owner || intent.submissionId !== item.submissionId ||
           intent.metadataDigest !== this.metadataDigest(item)) throw invalid()
     }
-    if (data.versioning !== undefined && !require('./tenant-versioning').validRecords(data.versioning)) throw invalid()
     return data
   }
 
@@ -156,11 +148,11 @@ class TenantUploadStore extends UploadStore {
       ...(item.inlineDigest ? [item.inlineDigest] : [])]))
   }
 
-  async read () {
+  async readAuthority () {
     const response = await this.request(this.prefix + 'control.json', 'r', { headers: { 'Cache-Control': 'no-cache' } })
     if (response.status === 404) {
       await response.body?.cancel()
-      return { data: this.empty(), etag: null }
+      return { marker: null, etag: null }
     }
     if (response.status !== 200 || !response.headers.get('etag')) {
       await response.body?.cancel()
@@ -172,157 +164,39 @@ class TenantUploadStore extends UploadStore {
       if (!(error instanceof SyntaxError) && !(error instanceof ProxyError)) throw error
       throw invalid()
     }
-    return { data: this.validate(data), etag: response.headers.get('etag') }
+    if (data?.version !== 1 || JSON.stringify(data.scope) !== JSON.stringify(this.scope) ||
+        (data.migration !== undefined && !validAuthorityMarker(data.migration))) throw invalid()
+    return { marker: data.migration ?? null, etag: response.headers.get('etag') }
   }
 
-  async assertActiveConnection () {
-    const active = await this.registry.assertActiveConnection(this.scope)
-    if ((await this.read()).data.migration) {
-      throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'Files admission is fenced. Reconcile the connection migration; do not replay submissions.')
+  async initializeAuthority (marker) {
+    if (!validAuthorityMarker(marker) || marker.phase !== 'database') throw invalid()
+    const current = await this.readAuthority()
+    if (current.marker) {
+      if (JSON.stringify(current.marker) !== JSON.stringify(marker)) throw invalid()
+      return
     }
-    return active
-  }
-
-  async getUpload (owner, identifier, job = false) {
-    await this.registry.assertErasureOpen(this.scope)
-    const { data } = await this.read()
-    if (data.migration?.phase === 'database') {
-      throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'Files is fenced for Database migration. Existing outcomes were kept.')
-    }
-    const upload = data.uploads.find(item => (job ? item.jobId : item.uploadId) === identifier)
-    if (!upload) throw new ProxyError(404, 'UPLOAD_NOT_FOUND', 'The job was not found.')
-    if (upload.owner !== owner) throw new ProxyError(403, 'UPLOAD_NOT_OWNED', 'The upload belongs to another verified individual.')
-    return upload
-  }
-
-  async fenceMigration (id, fencedAt) {
-    const migration = { id, phase: 'fenced', fencedAt }
-    if (!validMigration(migration)) throw invalid()
-    await this.registry.assertActiveConnection(this.scope)
-    return this.edit(data => {
-      if (data.offboarding || (data.migration && data.migration.id !== id)) throw invalid()
-      data.migration ??= migration
-      return data.migration
-    }, { migrationWrite: true })
-  }
-
-  async completeMigration (id, expectedETag) {
-    return this.edit(data => {
-      if (!data.migration || data.migration.id !== id) throw invalid()
-      data.migration.phase = 'database'
-    }, { migrationWrite: true, expectedETag })
-  }
-
-  async fenceOffboarding (jobId, fencedAt) {
-    const fence = { jobId, fencedAt }
-    if (!validOffboardingFence(fence)) throw invalid()
-    await this.registry.assertOffboardingConnection(this.scope, jobId)
-    await this.edit(data => {
-      if (data.offboarding && data.offboarding.jobId !== jobId) throw invalid()
-      data.offboarding ??= fence
-      for (const item of data.uploads) {
-        if (item.state !== 'queued') continue
-        item.state = 'failed'
-        item.error = {
-          code: 'TENANT_OFFBOARDING_CANCELLED', message: 'Offboarding cancelled this upload before a worker claimed it.',
-          retryable: false, reconciliationRequired: false
-        }
-      }
-    })
-  }
-
-  async edit (change, { admission = false, migrationWrite = false, expectedETag } = {}) {
+    if (current.etag !== null) throw invalid()
     const permit = await this.registry.claimMetadataWrite(this.scope)
     try {
-      return await this.editWithPermit(change, { admission, migrationWrite, expectedETag }, permit)
-    } finally {
-      if (!permit.uncertain) await this.registry.releaseMetadataWrite(this.scope, permit)
-    }
-  }
-
-  async importAssociation (intent) {
-    return this.edit(data => {
-      const saved = data.intents.find(item => item.owner === intent.owner && item.submissionId === intent.submissionId)
-      if (saved) return assertReconnection(saved, intent)
-      if (data.intents.length >= MAX_INTENTS) {
-        throw new ProxyError(507, 'TENANT_TRACKING_QUOTA_EXCEEDED', 'Retained submission capacity is full. Existing links were kept.')
-      }
-      data.intents.push(intent)
-      return intent
-    }, { admission: true })
-  }
-
-  async editWithPermit (change, { admission, migrationWrite, expectedETag }, permit) {
-    for (let attempt = 0; attempt < METADATA_WRITE_ATTEMPTS; attempt++) {
-      const { data, etag } = await this.read()
-      if (expectedETag !== undefined && etag !== expectedETag) {
-        throw new ProxyError(409, 'MIGRATION_SNAPSHOT_CHANGED', 'The fenced source changed before cutover. Existing records were kept.')
-      }
-      const fence = data.offboarding && JSON.stringify(data.offboarding)
-      const migration = data.migration && JSON.stringify(data.migration)
-      if (!migrationWrite && (data.migration?.phase === 'database' || (admission && migration))) {
-        throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'Files is fenced for Database migration. Existing outcomes were kept.')
-      }
-      if (admission && fence) {
-        throw new ProxyError(403, 'TENANT_CONNECTION_SUSPENDED', 'The upload ledger is fenced for offboarding. Existing outcomes must be reconciled, not replayed.')
-      }
-      const before = data.intents.map(item => item.uploadId)
-      const result = change(data)
-      if (!migrationWrite && JSON.stringify(data.migration) !== (migration || undefined)) throw invalid()
-      if (fence && JSON.stringify(data.offboarding) !== fence) throw invalid()
-      for (const item of data.uploads) {
-        let intent = data.intents.find(value => value.uploadId === item.uploadId)
-        if (!intent) {
-          if (data.intents.some(value => value.owner === item.owner && value.submissionId === item.submissionId)) {
-            throw new ProxyError(409, 'TENANT_SUBMISSION_REPLAY_BLOCKED', 'This submission already has a retained intent. Reconcile it; do not create a replacement.')
-          }
-          if (data.intents.length >= MAX_INTENTS) {
-            throw new ProxyError(507, 'TENANT_TRACKING_QUOTA_EXCEEDED', 'Retained submission capacity is full. Publisher lifecycle cleanup is required before another upload.')
-          }
-          intent = { uploadId: item.uploadId, owner: item.owner, submissionId: item.submissionId,
-            metadataDigest: this.metadataDigest(item), phase: 'prepared', createdAt: Date.now() }
-          data.intents.push(intent)
-        }
-        if (['prepared', 'uploading', 'uploaded', 'uploadUnknown', 'failed'].includes(intent.phase)) {
-          intent.phase = ({ open: 'prepared', queued: 'uploading', uploading: 'uploading',
-            completed: 'uploaded', failed: 'failed', outcomeUnknown: 'uploadUnknown', deleting: 'cancelled' })[item.state]
-        }
-      }
-      if (before.some(id => !data.intents.some(item => item.uploadId === id))) throw invalid()
-      for (const intent of data.intents) {
-        if (!data.uploads.some(item => item.uploadId === intent.uploadId)) intent.filesRemoved = true
-      }
-      this.validate(data)
-      if (!migrationWrite) await this.registry.assertErasureOpen(this.scope)
-      const body = JSON.stringify(data)
-      if (Buffer.byteLength(body) > MAX_BYTES) {
-        throw new ProxyError(507, 'TENANT_UPLOAD_METADATA_QUOTA_EXCEEDED', 'Tenant upload metadata capacity is full. No new mutation was committed.')
-      }
-      if (admission) await this.registry.assertActiveConnection(this.scope)
+      const body = JSON.stringify({ version: 1, scope: this.scope, migration: marker })
       let response
       try {
         response = await this.request(this.prefix + 'control.json', 'w', {
           method: 'PUT', headers: {
-            'Content-Type': 'application/json', 'x-ms-blob-type': 'BlockBlob',
-            ...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
+            'Content-Type': 'application/json', 'x-ms-blob-type': 'BlockBlob', 'If-None-Match': '*'
           }, body
         })
       } catch (error) { permit.uncertain = true; throw error }
       await response.body?.cancel()
-      if (response.status === 201) return result
+      if (response.status === 201) return
       if (![409, 412].includes(response.status)) { permit.uncertain = true; throw unavailable() }
+      const saved = await this.readAuthority()
+      if (JSON.stringify(saved.marker) !== JSON.stringify(marker)) throw invalid()
+    } finally {
+      if (!permit.uncertain) await this.registry.releaseMetadataWrite(this.scope, permit)
     }
-    throw new ProxyError(409, 'TENANT_UPLOAD_STORAGE_BUSY', 'Tenant upload metadata changed concurrently. Reconcile before explicitly retrying.')
-  }
-
-  async remove (id) {
-    const intent = (await this.read()).data.intents.find(item => item.uploadId === id)
-    if (!intent) throw invalid()
-    if (intent.phase === 'attaching' && intent.attachmentAt + 120000 > Date.now()) {
-      throw new ProxyError(409, 'TENANT_ATTACHMENT_ACTIVE', 'An attachment operation may still be using this upload. Keep its references.')
-    }
-    return super.remove(id)
   }
 }
 
-module.exports = { TenantUploadStore, scopeOf, uploadIdFor, assertReconnection, MAX_INTENTS, MAX_BYTES }
+module.exports = { TenantUploadStore, scopeOf, uploadIdFor, assertReconnection }

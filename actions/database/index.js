@@ -3,9 +3,10 @@ const { inspectIndexes } = require('./schema')
 const { ProxyError } = require('../approval-proxy/validation')
 
 function diagnostic (config, indexes) {
-  return { authority: 'files', cutoverReady: false, region: config.region, ...indexes,
-    authorityScope: 'default-before-per-connection-migration',
-    remaining: ['isolated-live-verification', 'operator-index-setup', 'per-connection-migration'] }
+  return { authority: 'database', cutoverReady: false, region: config.region, ...indexes,
+    authorityScope: 'per-connection-authority-not-inspected',
+    remaining: ['operator-index-setup', ...(config.serviceMode === 'singleTenant' ? ['administrator-fixed-setup'] : []),
+      'isolated-live-verification'] }
 }
 
 function createAction (config, dependencies = {}) {
@@ -31,7 +32,7 @@ exports.main = async params => {
     // Never return the raw SDK error or invocation inputs.
     return { error: {
       code: error instanceof ProxyError ? error.code : 'DATABASE_UNAVAILABLE',
-      message: error instanceof ProxyError ? error.message : 'Database diagnostics are unavailable. Files remains authoritative.',
+      message: error instanceof ProxyError ? error.message : 'Database diagnostics are unavailable. Connection authority was not verified.',
       ...(error instanceof ProxyError && error.code === 'DATABASE_BINDING_INVALID'
         ? { bindingCheck: error.bindingCheck } : {})
     } }

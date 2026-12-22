@@ -3,7 +3,6 @@ const { test } = require('node:test')
 const { randomUUID, createHash } = require('node:crypto')
 const { integration } = require('./helpers/database-integration')
 const { metadata } = require('./helpers/database-workflows')
-const { createMigrationService } = require('../actions/database/migration')
 const { withSelectedUploads, withSelectedRepository, runtimeInputs } = require('../actions/database/routing')
 const { admitEvents, processEvent, wakeAttachment, jobKey } = require('../actions/database/events')
 const { createAction } = require('../actions/workfront-proxy')
@@ -120,8 +119,7 @@ test('new pending connections initialize Database before activation and use real
   const { TenantUploadStore } = require('../actions/workfront-proxy/tenant-storage')
   const { TenantSubscriptionStore } = require('../actions/tenant-subscriptions')
   const ledger = new TenantUploadStore(h.config, connection, h.files, h.fetch)
-  assert.equal((await ledger.read()).data.intents.length, 0)
-  assert.equal((await ledger.read()).data.migration.phase, 'database')
+  assert.equal((await ledger.readAuthority()).marker.phase, 'database')
   const subscriptions = new TenantSubscriptionStore(h.config, h.files, h.fetch)
   const route = subscriptions.route(connection)
   const inboxBefore = await subscriptions.inbox(route)
@@ -141,7 +139,7 @@ test('new pending connections initialize Database before activation and use real
   assert.equal((await createWebhook(h.config, '', h.deps)(event)).statusCode, 200)
   assert.equal(await (await repository.collection('events')).countDocuments(repository.scope), 1)
   assert.equal((await subscriptions.inbox(route)).etag, inboxBefore.etag)
-  assert.equal((await subscriptions.inbox(route)).data.events.length, 0)
+  assert.equal((await subscriptions.inbox(route)).data.events, undefined)
 })
 
 test('competing and interrupted enrollment resumes one identity without activating or selecting Files', async () => {
@@ -181,26 +179,27 @@ test('enrollment fails closed for unavailable Database, missing indexes, existin
   h.collections.get(COLLECTIONS.intents).indexes = indexes
   const { TenantUploadStore } = require('../actions/workfront-proxy/tenant-storage')
   const ledger = new TenantUploadStore(h.config, pending, h.files, h.fetch)
-  await ledger.edit(data => data.intents.push({
-    uploadId: randomUUID(), owner: h.ctx.owner, submissionId: randomUUID(),
-    metadataDigest: 'a'.repeat(64), phase: 'prepared', createdAt: Date.now()
-  }))
+  h.metadata.set(ledger.prefix + 'control.json', { body: JSON.stringify({
+    version: 1, scope: ledger.scope, intents: [{ retainedLegacyRecord: true }]
+  }), etag: '"legacy"' })
   await assert.rejects(initializeDatabaseEnrollment(h.config, pending, h.deps), { code: 'DATABASE_ENROLLMENT_CHANGED' })
   await h.registry.suspendConnection(pending.organizationId, pending.connectionId)
   await assert.rejects(initializeDatabaseEnrollment(h.config, pending, h.deps), { code: 'DATABASE_ENROLLMENT_CHANGED' })
-  assert.equal((await ledger.read()).data.migration, undefined)
+  assert.equal(JSON.parse(h.metadata.get(ledger.prefix + 'control.json').body).migration, undefined)
 })
 
 test('private connection inspection returns only the verified matching binding without fencing or changing records', async () => {
   const h = await integration()
+  await h.cutover()
   const maintenance = createMaintenance(h.config, h.client, h.deps)
   const result = await maintenance({ operation: 'connection', organizationId: h.ctx.organizationId, host: h.ctx.host })
   assert.equal(result.connectionId, h.ctx.connectionId)
   assert.equal(result.tenantId, h.ctx.tenantId)
   assert.equal(result.workfrontHost, h.ctx.host)
-  assert.equal(result.migration, null)
+  assert.equal(result.authority, 'database')
+  assert.equal(result.authorityVerified, true)
   assert.equal(result.inFlight, 0)
-  assert.equal((await h.ledger.read()).data.migration, undefined)
+  assert.equal((await h.ledger.readAuthority()).marker.phase, 'database')
   await assert.rejects(maintenance({ operation: 'connection', organizationId: h.ctx.organizationId, host: 'other.my.workfront.adobe.com' }),
     { code: 'TENANT_CONNECTION_CHANGED' })
   await assert.rejects(maintenance({ operation: 'connection', organizationId: h.ctx.organizationId, host: h.ctx.host, tenantId: h.ctx.tenantId }),
@@ -224,7 +223,7 @@ test('private SDK probe verifies competing claims and bounded reads, then remove
   assert.equal(result.verified, true)
   assert.equal(h.collections.get('express_ura_sdk_probe_v1').records.size, 0)
   assert.equal(h.providerWrites.length, 0)
-  assert.equal((await h.ledger.read()).data.migration, undefined)
+  assert.equal((await h.ledger.readAuthority()).marker, null)
 })
 
 test('private SDK probe rejects incompatible return shapes and still cleans its temporary records', async () => {
@@ -285,97 +284,7 @@ test('private SDK probe surfaces unconfirmed cleanup without exposing SDK error 
     assert.ok(!error.message.includes('synthetic-private'))
     return true
   })
-  assert.equal((await h.ledger.read()).data.migration, undefined)
-})
-
-test('fenced migration resumes partial independent imports, retains physically present expired events, and never falls back', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 })
-  const h = await integration()
-  const id = randomUUID()
-  const intent = { uploadId: randomUUID(), owner: h.ctx.owner, submissionId: randomUUID(),
-    metadataDigest: 'a'.repeat(64), phase: 'prepared', createdAt: Date.now(), filesRemoved: true }
-  await h.ledger.edit(data => { data.intents.push(intent) })
-  const route = h.subscriptions.route(h.ctx)
-  const inbox = (await h.subscriptions.inbox(route)).data
-  await h.subscriptions.putInbox(route, { ...inbox, events: [{
-    type: 'DOCV', digest: 'b'.repeat(64), seconds: 1700000000, nano: 0, expiresAt: 1700000000000
-  }] }, null, h.ctx)
-  const service = createMigrationService(h.config, h.ctx, h.client, { ...h.deps, legacyStore: h.ledger })
-  await service.begin(id)
-  for (const limit of [0, 101, '50', null]) {
-    await assert.rejects(service.step(id, limit), { code: 'INVALID_INPUT' })
-  }
-  await assert.rejects(withSelectedUploads(h.config, h.ctx, h.deps, () => assert.fail()), { code: 'TENANT_STORAGE_MIGRATING' })
-  await assert.rejects(service.step(id), { code: 'MIGRATION_DRAIN_PENDING' })
-  await assert.rejects(h.subscriptions.recordEvents(route, 'DOCV', []), { code: 'TENANT_STORAGE_MIGRATING' })
-  t.mock.timers.tick(720001)
-  let fail = true
-  h.hooks.afterInsert = async name => { if (name === COLLECTIONS.events && fail) { fail = false; throw new Error('lost acknowledgement') } }
-  const first = await service.step(id, 1)
-  assert.equal(first.imported, 1)
-  assert.equal(first.state, 'importing')
-  const complete = await service.step(id, 1)
-  assert.equal(complete.state, 'complete')
-  assert.equal(complete.authority, 'database-verified')
-  const imported = await h.repository.read('intents', intent.uploadId, { owner: intent.owner })
-  assert.equal(imported.value.submissionId, intent.submissionId)
-  assert.equal(h.collections.get(COLLECTIONS.events).records.size, 1)
-  assert.equal([...h.collections.get(COLLECTIONS.events).records.values()][0].value.expiresAt, undefined)
-  await assert.rejects(h.ledger.edit(data => { data.intents = [] }), { code: 'TENANT_STORAGE_MIGRATING' })
-  await assert.rejects(withSelectedUploads(h.config, h.ctx, { ...h.deps, databaseSession: undefined }, () => assert.fail()), { code: 'DATABASE_UNAVAILABLE' })
-  assert.equal((await service.step(id)).state, 'complete')
-})
-
-test('migration activation acknowledgement loss repairs the pointer, while a changed source refuses cutover', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 })
-  const h = await integration()
-  const service = createMigrationService(h.config, h.ctx, h.client, h.deps)
-  const id = randomUUID()
-  await service.begin(id)
-  t.mock.timers.tick(720001)
-  let lost = true
-  h.hooks.afterUpdate = async (name, row) => {
-    if (name === COLLECTIONS.controls && row.key === 'authority' && row.value.state === 'active' && lost) {
-      lost = false
-      throw new Error('lost activation')
-    }
-  }
-  await assert.rejects(service.step(id), { code: 'DATABASE_WRITE_UNCONFIRMED' })
-  assert.equal((await h.ledger.read()).data.migration.phase, 'fenced')
-  assert.equal((await service.step(id)).state, 'complete')
-  const other = await integration()
-  const migration = createMigrationService(other.config, other.ctx, other.client, other.deps)
-  const next = randomUUID()
-  await other.ledger.edit(data => {
-    for (let index = 0; index < 2; index++) data.intents.push({ uploadId: randomUUID(), owner: other.ctx.owner,
-      submissionId: randomUUID(), metadataDigest: 'a'.repeat(64), phase: 'prepared', createdAt: Date.now() })
-  })
-  await migration.begin(next)
-  t.mock.timers.tick(720001)
-  await migration.step(next, 1)
-  const [key, saved] = [...other.metadata.entries()].find(([key]) => key.endsWith('/control.json'))
-  const source = JSON.parse(saved.body)
-  source.intents[1].createdAt++
-  other.metadata.set(key, { body: JSON.stringify(source), etag: '"changed-source"' })
-  await assert.rejects(migration.step(next), { code: 'MIGRATION_SNAPSHOT_CHANGED' })
-  assert.equal((await other.ledger.read()).data.migration.phase, 'fenced')
-  const late = await integration()
-  await late.ledger.edit(data => { data.intents.push({ uploadId: randomUUID(), owner: late.ctx.owner,
-    submissionId: randomUUID(), metadataDigest: 'a'.repeat(64), phase: 'prepared', createdAt: Date.now() }) })
-  const lateMigration = createMigrationService(late.config, late.ctx, late.client, late.deps)
-  const lateId = randomUUID()
-  await lateMigration.begin(lateId)
-  t.mock.timers.tick(720001)
-  late.hooks.afterUpdate = async (name, row) => {
-    if (name === COLLECTIONS.controls && row.key === 'migration' && row.value.state === 'verified') {
-      const [key, saved] = [...late.metadata.entries()].find(([key]) => key.endsWith('/control.json'))
-      const source = JSON.parse(saved.body)
-      source.intents[0].createdAt++
-      late.metadata.set(key, { body: JSON.stringify(source), etag: '"late-checkpoint"' })
-    }
-  }
-  await assert.rejects(lateMigration.step(lateId), { code: 'MIGRATION_SNAPSHOT_CHANGED' })
-  assert.equal((await late.ledger.read()).data.migration.phase, 'fenced')
+  assert.equal((await h.ledger.readAuthority()).marker, null)
 })
 
 test('actual public routes exceed lifetime intent/group ceilings after cutover and use the same durable approval/evidence records', async t => {
@@ -439,7 +348,7 @@ test('actual public routes exceed lifetime intent/group ceilings after cutover a
   assert.equal(evidence.statusCode, 200, JSON.stringify(evidence.body))
   assert.equal(evidence.body.data.evidence.length, 1)
   assert.equal(evidence.body.data.automaticCleanup, false)
-  assert.equal((await h.ledger.read()).data.intents.length, 0)
+  assert.equal((await h.ledger.readAuthority()).marker.phase, 'database')
 })
 
 test('a durable Database approval claim prevents another provider POST without any browser group checkpoint', async () => {
@@ -629,7 +538,7 @@ test('Database offboarding persists exact large-history counts without poisoning
   await foreign.insert('intents', randomUUID(), { submissionId: randomUUID(), phase: 'uploadUnknown' }, { owner })
   await foreign.insert('events', 'foreign-event', { state: 'pending' })
   await foreign.insert('operations', randomUUID(), { owner, fingerprint: 'c'.repeat(64), state: 'writing' }, { owner })
-  const legacy = await h.ledger.read()
+  const marker = await h.ledger.readAuthority()
   const current = await h.registry.organization(h.ctx.organizationId)
   const claim = await h.registry.customer(h.ctx.customerId)
   const service = createOffboardingService(h.config, { ...h.deps, registryFiles: h.files })
@@ -645,7 +554,7 @@ test('Database offboarding persists exact large-history counts without poisoning
   assert.ok(result.drain.blockers.includes('EVENTS_PENDING'))
   assert.equal(result.drain.readyForRemoval, false)
   assert.deepEqual((await service.get(target)).drain, result.drain)
-  assert.deepEqual(await h.ledger.read(), legacy)
+  assert.deepEqual(await h.ledger.readAuthority(), marker)
   assert.equal(await (await h.repository.collection('intents')).countDocuments(h.repository.scope), 257)
   assert.equal(await (await h.repository.collection('events')).countDocuments(h.repository.scope), 257)
   assert.equal((await h.registry.findActiveConnection(connection.organizationId)).connectionId, connection.connectionId)
@@ -661,7 +570,7 @@ test('offboarding never selects Files when Database credentials disappear and id
     revision: connectionRevision(current, claim), idempotencyKey: randomUUID() }
   const service = createOffboardingService({ ...h.config, database: { configured: false } },
     { ...h.deps, registryFiles: h.files, databaseSession: undefined })
-  const legacy = await h.ledger.read()
+  const marker = await h.ledger.readAuthority()
   await assert.rejects(service.start(input), { code: 'DATABASE_UNAVAILABLE' })
   const saved = (await h.registry.organization(h.ctx.organizationId)).data.offboarding
   const target = { imsOrgId: input.imsOrgId, tenantId: input.tenantId, connectionId: input.connectionId, jobId: saved.jobId }
@@ -669,7 +578,7 @@ test('offboarding never selects Files when Database credentials disappear and id
   await assert.rejects(service.start(input), { code: 'DATABASE_UNAVAILABLE' })
   await assert.rejects(service.reconcile({ ...target, revision: status.revision }), { code: 'DATABASE_UNAVAILABLE' })
   assert.equal((await h.repository.read('controls', 'authority')).value.state, 'active')
-  assert.deepEqual(await h.ledger.read(), legacy)
+  assert.deepEqual(await h.ledger.readAuthority(), marker)
   assert.equal((await service.get(target)).drain, undefined)
   const restored = createOffboardingService(h.config, { ...h.deps, registryFiles: h.files })
   const resumed = await restored.start(input)

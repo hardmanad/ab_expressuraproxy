@@ -34,8 +34,22 @@ async function receiveTenantEvents (config, params, dependencies = {}) {
   }
   const registry = new TenantRegistry(config, files, dependencies.fetch)
   registry.signal = signal
-  const connection = await registry.findActiveConnection(record.connection.organizationId)
-  assertRegisteredBinding(connection, record.connection)
+  const fixed = require('../service-profile').fixed(config)
+  if (fixed || dependencies.enforceInstallation) {
+    await require('../fixed-installation').assertInstallation(config, { ...dependencies, files },
+      { allowIncomplete: true, connection: record.connection })
+  }
+  let connection
+  if (fixed) {
+    require('../service-profile').assertFixedBinding(config, record.connection)
+    connection = (await registry.connection(record.connection.organizationId, record.connection.connectionId)).data
+    const claim = await registry.customer(connection.customerId)
+    if (!claim || !registry.matches(connection, claim.data)) throw new ProxyError(403, 'TENANT_EVENT_BINDING_CHANGED', 'Notification binding changed.')
+    assertRegisteredBinding({ ...connection, state: 'active' }, record.connection)
+  } else {
+    connection = await registry.findActiveConnection(record.connection.organizationId)
+    assertRegisteredBinding(connection, record.connection)
+  }
   if (!subscriptions.matches(connection, record.connection)) {
     throw new ProxyError(403, 'TENANT_EVENT_BINDING_CHANGED', 'The notification does not match the active connection identity.')
   }
@@ -49,8 +63,7 @@ async function receiveTenantEvents (config, params, dependencies = {}) {
   })
   await require('../database/routing').withSelectedRepository(config, connection, {
     ...dependencies, files, registry, signal, storageFetch: dependencies.fetch
-  }, repository => repository ? require('../database/events').admitEvents(repository, events)
-    : subscriptions.recordEvents(route[1], type, events))
+  }, repository => require('../database/events').admitEvents(repository, events, Date.now(), fixed))
   signal.throwIfAborted()
   return { accepted: events.length }
 }

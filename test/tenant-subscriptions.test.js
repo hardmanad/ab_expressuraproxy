@@ -10,6 +10,8 @@ const { createWebhook } = require('../actions/workfront-deletions')
 const { DeletionStore } = require('../actions/workfront-deletions/storage')
 const { prepareConfiguration } = require('../scripts/configure-action')
 const { tenantReadiness, POLICY } = require('../actions/tenant-readiness')
+const { databaseHarness, initializeAuthority } = require('./helpers/database-workflows')
+const { TenantMetadataRepository } = require('../actions/database/repository')
 
 const ORG = '000000000000000000000001@AdobeOrg'
 const ORG_B = '000000000000000000000002@AdobeOrg'
@@ -19,7 +21,9 @@ const SESSION = 'synthetic-private-workfront-session'
 const config = prepareConfiguration({
   WORKFRONT_HOST: 'legacy.my.workfront.adobe.com', IMS_ORG_ID: ORG,
   OAUTH_WEB_CLIENT_ID: 'synthetic-web-client', OAUTH_SPA_CLIENT_ID: CLIENT,
-  WORKFRONT_OWNER_NAMESPACE: 'synthetic-runtime-namespace', SERVICE_MODE: 'multiTenant'
+  WORKFRONT_OWNER_NAMESPACE: 'synthetic-runtime-namespace', SERVICE_MODE: 'multiTenant',
+  ADOBE_S2S_CLIENT_ID: 'synthetic-db-client', ADOBE_S2S_CLIENT_SECRET: 'synthetic-db-secret',
+  ADOBE_S2S_SCOPES: 'openid,AdobeID', AIO_DB_REGION: 'amer'
 })['workfront-proxy']
 const host = 'alpha.my.workfront.adobe.com'
 const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64')
@@ -32,6 +36,7 @@ const params = (body = { operation: 'provisionTenantSubscriptions', host }) => (
 const logger = { info () {}, error () {} }
 
 function harness () {
+  const database = databaseHarness()
   const records = new Map()
   const subscriptions = new Map()
   const remoteTokens = new Map()
@@ -118,10 +123,16 @@ function harness () {
   const action = actionWith()
   const activate = async (organizationId = ORG, customerId = 'a'.repeat(32), target = host) => {
     const pending = await registry.beginConnection({ organizationId, customerId, host: target })
-    return registry.activateConnection(organizationId, pending.connectionId)
+    const connection = await registry.activateConnection(organizationId, pending.connectionId)
+    await initializeAuthority(database.client, config, connection, registry, files, storageFetch)
+    return connection
   }
   const provision = connection => provisionSubscriptions(config, connection, SESSION, { store: store(), key: KEY, fetch })
-  return { records, subscriptions, remoteTokens, calls, logs, hooks, files, storageFetch, registry, store, action, actionWith, activate, provision }
+  const receiver = () => createWebhook(config, undefined, {
+    files, fetch: storageFetch, logger, databaseSession: work => work(database.client)
+  })
+  return { records, subscriptions, remoteTokens, calls, logs, hooks, files, storageFetch, registry,
+    store, action, actionWith, activate, provision, database, receiver }
 }
 
 function event (subscription, overrides = {}) {
@@ -639,11 +650,13 @@ test('missing replacement requires 404 plus exhaustive scan, journals intent and
   assert.equal(h.calls.filter(call => call.headers.sessionID && call.method === 'POST').length, 3)
   assert.equal(h.calls.some(call => call.method === 'DELETE'), false)
   assert.equal(h.subscriptions.get('subscription-3').url, original.url)
-  const receiver = createWebhook(config, undefined, { files: h.files, fetch: h.storageFetch, logger })
+  const receiver = h.receiver()
   assert.equal((await receiver(oldDelivery)).statusCode, 200)
   const observed = (await h.action(healthParams('getTenantSubscriptionHealth', connection))).body.data
-  assert.ok(observed.subscriptions[0].firstObservedAt > 0)
-  assert.ok(observed.subscriptions[0].lastObservedAt >= observed.subscriptions[0].firstObservedAt)
+  assert.equal(observed.subscriptions[0].firstObservedAt, null)
+  assert.equal(observed.subscriptions[0].lastObservedAt, null)
+  const repository = new TenantMetadataRepository(h.database.client, config, connection, h.registry)
+  assert.equal(await (await repository.collection('events')).countDocuments(repository.scope), 1)
 })
 
 test('repair cannot adopt unrelated exact-URL bindings or recreate on ambiguous lists and uncertain replacement creates', async () => {
@@ -779,7 +792,7 @@ test('an expired check claim is fenced from overwriting a subsequent completed m
   assert.ok(final.data.possibleGapSince > 0)
 })
 
-test('legacy numeric delivery is first-only until a genuine new event supplies the last timestamp', async () => {
+test('archived numeric delivery remains read-only while new events are retained in Database', async () => {
   const h = harness()
   const connection = await h.activate()
   await h.provision(connection)
@@ -795,11 +808,13 @@ test('legacy numeric delivery is first-only until a genuine new event supplies t
   assert.equal(initial.lastObservedAt, null)
   await h.action(healthParams('checkTenantSubscriptionHealth', connection))
   assert.equal((await read()).body.data.subscriptions[0].lastObservedAt, null)
-  const receiver = createWebhook(config, undefined, { files: h.files, fetch: h.storageFetch, logger })
+  const receiver = h.receiver()
   assert.equal((await receiver(webhookParams(h, 'subscription-1'))).statusCode, 200)
   const observed = (await read()).body.data.subscriptions[0]
   assert.equal(observed.firstObservedAt, first)
-  assert.ok(observed.lastObservedAt > first)
+  assert.equal(observed.lastObservedAt, null)
+  const repository = new TenantMetadataRepository(h.database.client, config, connection, h.registry)
+  assert.equal(await (await repository.collection('events')).countDocuments(repository.scope), 1)
 })
 
 test('experimental admission uses both saved registrations, not observed delivery, and exposes only bound capabilities', async () => {
@@ -1196,25 +1211,25 @@ test('ambiguous and malformed reconciliation lists, duplicate owned URLs and mis
   }
 })
 
-test('two tenant receivers enforce route/token/customer/subscription isolation and persist actual delivery by subscription', async () => {
+test('two tenant receivers enforce isolation and retain deduplicated Database events without Files tracking', async () => {
   const h = harness()
   const alpha = await h.activate()
   const beta = await h.activate(ORG_B, 'b'.repeat(32), 'beta.my.workfront.com')
   await h.provision(alpha)
   await h.provision(beta)
-  const receiver = createWebhook(config, undefined, { files: h.files, fetch: h.storageFetch, logger })
+  const receiver = h.receiver()
   const good = webhookParams(h, 'subscription-1')
   assert.equal((await receiver(good)).statusCode, 200)
   assert.equal((await receiver(good)).statusCode, 200)
   const status = await h.provision(alpha)
-  assert.deepEqual(status.subscriptions.map(item => item.deliveryStatus), ['observed', 'unverified'])
+  assert.deepEqual(status.subscriptions.map(item => item.deliveryStatus), ['unverified', 'unverified'])
   assert.deepEqual((await h.provision(beta)).subscriptions.map(item => item.deliveryStatus), ['unverified', 'unverified'])
   const receipt = { documentId: 'd'.repeat(32), documentVersionId: 'e'.repeat(32) }
-  const a = await h.store().inbox(h.store().route(alpha))
-  const b = await h.store().inbox(h.store().route(beta))
-  assert.equal(a.data.events.length, 1)
-  assert.equal(a.data.events[0].digest, createHash('sha256').update(receipt.documentId).digest('hex'))
-  assert.equal(b.data.events.length, 0)
+  const a = new TenantMetadataRepository(h.database.client, config, alpha, h.registry)
+  const b = new TenantMetadataRepository(h.database.client, config, beta, h.registry)
+  assert.equal(await (await a.collection('events')).countDocuments(a.scope), 1)
+  assert.equal(await (await b.collection('events')).countDocuments(b.scope), 0)
+  assert.equal([...h.records.keys()].some(key => key.includes('/inbox/')), false)
   const legacy = new DeletionStore({ ...config, imsOrg: alpha.organizationId, host: alpha.host,
     deletions: { customerId: alpha.customerId } }, h.files, h.storageFetch)
   assert.equal((await legacy.lookup([receipt])).deleted.length, 0)
@@ -1236,7 +1251,7 @@ test('rejects suspended bindings and mixed batches before writes; never acknowle
   const h = harness()
   const connection = await h.activate()
   await h.provision(connection)
-  const receiver = createWebhook(config, undefined, { files: h.files, fetch: h.storageFetch, logger })
+  const receiver = h.receiver()
   const payload = event(h.subscriptions.get('subscription-1'))
   const mixed = webhookParams(h, 'subscription-1', [payload, { ...payload, subscriptionId: 'foreign' }])
   assert.equal((await receiver(mixed)).statusCode, 400)
@@ -1244,17 +1259,19 @@ test('rejects suspended bindings and mixed batches before writes; never acknowle
   let release
   const durable = new Promise(resolve => { release = resolve })
   let finished = false
-  h.hooks.storage = async (key, options) => {
-    if (key.includes('/inbox/') && options.method === 'PUT') await durable
+  h.database.hooks.beforeInsert = async name => {
+    if (name === require('../actions/database/schema').COLLECTIONS.events) await durable
   }
   const pending = receiver(webhookParams(h, 'subscription-1')).then(result => { finished = true; return result })
   await new Promise(setImmediate)
   assert.equal(finished, false)
   release()
   assert.equal((await pending).statusCode, 200)
-  h.hooks.storage = async key => key.includes('/inbox/') ? new Response(null, { status: 500 }) : undefined
+  h.database.hooks.beforeInsert = async name => {
+    if (name === require('../actions/database/schema').COLLECTIONS.events) throw new Error('Synthetic Database write failure')
+  }
   assert.equal((await receiver(webhookParams(h, 'subscription-2'))).statusCode, 503)
-  delete h.hooks.storage
+  delete h.database.hooks.beforeInsert
   await h.registry.suspendConnection(ORG, connection.connectionId)
   assert.equal((await receiver(webhookParams(h, 'subscription-1'))).statusCode, 403)
 })
@@ -1270,33 +1287,6 @@ test('encryption-key or destination changes require explicit recovery without re
     { code: 'SUBSCRIPTION_BINDING_CHANGED' })
   }
   assert.equal(h.subscriptions.size, 2)
-})
-
-test('minimal unmatched buffering deduplicates replay, preserves ordering, enforces capacity and prunes expiry without losing observation', async () => {
-  const h = harness()
-  const connection = await h.activate()
-  await h.provision(connection)
-  const route = h.store().route(connection)
-  const store = h.store()
-  const now = 1700000000000
-  const events = Array.from({ length: 256 }, (_, index) => ({
-    type: 'DOCU', id: index.toString(16).padStart(32, '0'), seconds: 1600000000, nano: 0
-  }))
-  await store.recordEvents(route, 'DOCU', events, now)
-  await store.recordEvents(route, 'DOCU', [events[0]], now + 1)
-  await store.recordEvents(route, 'DOCU', [{ ...events[0], nano: 2 }], now + 2)
-  await store.recordEvents(route, 'DOCU', [{ ...events[0], nano: 1 }], now + 3)
-  const full = (await store.inbox(route)).data
-  assert.equal(full.events.length, 256)
-  assert.equal(full.events[0].nano, 2)
-  assert.deepEqual(full.delivery.DOCU, { firstObservedAt: now, lastObservedAt: now + 3 })
-  const before = JSON.stringify([...h.records])
-  await assert.rejects(store.recordEvents(route, 'DOCV', [{ ...events[0], type: 'DOCV' }], now + 4), { code: 'TENANT_EVENT_INBOX_FULL' })
-  assert.equal(JSON.stringify([...h.records]), before)
-  await store.recordEvents(route, null, [], now + 86400003)
-  const expired = (await store.inbox(route)).data
-  assert.equal(expired.events.length, 0)
-  assert.deepEqual(expired.delivery.DOCU, full.delivery.DOCU)
 })
 
 test('encrypted webhook secrets are bound to their connection and subscription type', async () => {
@@ -1322,8 +1312,7 @@ test('held subscription and inbox contexts cannot create new provider work or ad
   await h.registry.suspendConnection(ORG, connection.connectionId)
   const calls = h.calls.length
   await assert.rejects(h.provision(connection), { code: 'TENANT_CONNECTION_SUSPENDED' })
-  await assert.rejects(store.recordEvents(route, 'DOCU',
-    [{ type: 'DOCU', id: 'd'.repeat(32), seconds: 1700000000, nano: 0 }]), { code: 'TENANT_CONNECTION_SUSPENDED' })
+  assert.equal((await h.receiver()(webhookParams(h, 'subscription-1'))).statusCode, 403)
   await assert.rejects(tenantReadiness(config, connection, { subscriptionStore: store }), { code: 'TENANT_CONNECTION_SUSPENDED' })
   assert.equal(h.calls.length, calls)
   assert.deepEqual(await store.inbox(route), before)
@@ -1347,7 +1336,8 @@ test('local drain fences retain an acknowledged subscription creation without ad
   const h = harness()
   const connection = await h.activate()
   const lifecycle = createOffboardingService(config, {
-    registry: h.registry, registryFiles: h.files, registryFetch: h.storageFetch
+    registry: h.registry, registryFiles: h.files, registryFetch: h.storageFetch,
+    databaseSession: work => work(h.database.client)
   })
   let observed
   h.hooks.afterCreate = async () => {
@@ -1369,11 +1359,14 @@ test('local drain fences retain an acknowledged subscription creation without ad
   const saved = await store.get(store.route(connection))
   assert.equal(saved.data.subscriptions.DOCU.id, 'subscription-1')
   assert.equal(h.subscriptions.size, 1)
-  assert.ok((await store.inbox(store.route(connection))).data.offboarding)
+  assert.equal((await h.registry.organization(ORG)).data.state, 'suspended')
 })
 
 async function offboarding (h, connection) {
-  const service = createOffboardingService(config, { registry: h.registry, registryFiles: h.files, registryFetch: h.storageFetch })
+  const service = createOffboardingService(config, {
+    registry: h.registry, registryFiles: h.files, registryFetch: h.storageFetch,
+    databaseSession: work => work(h.database.client)
+  })
   const current = await h.registry.organization(connection.organizationId)
   const claim = await h.registry.customer(connection.customerId)
   const job = await service.start({ imsOrgId: connection.organizationId, tenantId: connection.tenantId,
@@ -1520,13 +1513,13 @@ test('a stalled durable write aborts at the 3500 ms ingress budget without succe
     return controller.signal
   })
   h.hooks.storage = async (key, options) => {
-    if (key.includes('/inbox/') && options.method === 'PUT') {
+    if (key.endsWith('/control.json')) {
       return new Promise((resolve, reject) => {
         options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
       })
     }
   }
-  const receiver = createWebhook(config, undefined, { files: h.files, fetch: h.storageFetch, logger })
+  const receiver = h.receiver()
   let finished = false
   const pending = receiver(webhookParams(h, 'subscription-1')).then(result => { finished = true; return result })
   await new Promise(setImmediate)
@@ -1537,7 +1530,7 @@ test('a stalled durable write aborts at the 3500 ms ingress budget without succe
   assert.equal((await pending).statusCode, 503)
   delete h.hooks.storage
   const inbox = await h.store().inbox(h.store().route(connection))
-  assert.equal(inbox.data.events.length, 0)
+  assert.equal(inbox.data.events, undefined)
   assert.equal(inbox.data.delivery.DOCU, null)
 })
 

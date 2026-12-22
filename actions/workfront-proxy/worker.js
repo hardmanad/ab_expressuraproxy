@@ -6,7 +6,8 @@ exports.main = params => withStorageCapabilityCache(() => withTimingContext({ ..
   try {
     const config = require('./config.json')
     const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config, true)
-    if (require('../approval-proxy/validation').serviceMode(config) === 'multiTenant') {
+    await require('../fixed-installation').assertInstallation(config, {}, { allowIncomplete: false })
+    if (require('../service-profile').sharedEngine(config)) {
       return await require('./tenant-uploads').runTenantUploadWorker(config, clean, { databaseSession })
     }
     return await createUploadService(config).runWorker(clean)

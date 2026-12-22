@@ -88,7 +88,9 @@ function validateToken (token, previousScope) {
 }
 
 function createService (config, dependencies = {}) {
-  const multiTenant = serviceMode(config) === 'multiTenant'
+  const multiTenant = require('../service-profile').sharedEngine(config)
+  const fixed = require('../service-profile').fixed(config)
+  const profileConfig = config.tenantSetup ?? config
   const fetch = dependencies.fetch ?? globalThis.fetch
   const now = dependencies.now ?? Date.now
   const ownerOf = dependencies.verifiedOwner ?? (headers => verifiedOwner(headers, config, fetch))
@@ -128,6 +130,10 @@ function createService (config, dependencies = {}) {
     return hash(JSON.stringify([owner, config.imsOrg, origin, config.host, config.clientId]))
   }
   async function currentTenant (tenant) {
+    if (fixed) {
+      await require('../fixed-installation').assertInstallation(profileConfig, dependencies, { connection: tenant })
+      await require('../database/routing').withSelectedRepository(profileConfig, tenant, { ...dependencies, store: undefined }, () => {})
+    }
     const connection = await findTenantConnection(tenant.organizationId, config, dependencies)
     assertRegisteredBinding(connection, tenant)
     if (connection.tenantId !== tenant.tenantId || connection.connectionId !== tenant.connectionId) {
@@ -136,12 +142,14 @@ function createService (config, dependencies = {}) {
   }
   async function verifyTokenOwner (token, owner, host, expectedTenant, requestId) {
     if (multiTenant) {
+      if (fixed) await require('../fixed-installation').assertInstallation(profileConfig, dependencies)
       const headers = { authorization: `Bearer ${token.accessToken}` }
       const services = dependencies.identityServices?.(headers) ??
         require('../workfront-proxy').createIdentityServices(headers, {
           ...config, tenantIdentity: { clientIds: [config.clientId] }
         }, fetch, requestId)
       const verified = await verifyWorkfrontIdentity(headers, host, config, services)
+      if (fixed) require('../service-profile').assertFixedBinding(config, verified)
       const connection = await findTenantConnection(verified.organizationId, config, dependencies)
       assertRegisteredBinding(connection, verified)
       const tenant = {
@@ -171,7 +179,7 @@ function createService (config, dependencies = {}) {
     return { sessionId, sessionExpiresAt: record.expiresAt,
       access_token: token.accessToken, token_type: 'Bearer', expires_in: remaining,
       ...(multiTenant ? { connection: {
-        serviceMode: 'multiTenant', registered: true, ...tenantDescriptor(record.tenant)
+        serviceMode: serviceMode(config), registered: true, ...tenantDescriptor(record.tenant)
       } } : {}) }
   }
   const metadata = record => multiTenant ? { version: 2, tenant: record.tenant, keyId: record.keyId } : {}
@@ -180,12 +188,22 @@ function createService (config, dependencies = {}) {
   }
   return {
     async execute (input, headers, credentials, requestId) {
-      const tenantOperation = input.operation.endsWith('Tenant')
+      if (!fixed && dependencies.enforceInstallation) await require('../fixed-installation').assertInstallation(profileConfig, dependencies)
+      const fixedOperation = input.operation.endsWith('Fixed')
+      if (fixed !== fixedOperation) throw error(503, 'TENANT_SESSION_UNAVAILABLE', 'Use the session operations for this configured service profile.')
+      const tenantOperation = input.operation.endsWith('Tenant') || fixedOperation
       if (multiTenant !== tenantOperation) throw error(503, 'TENANT_SESSION_UNAVAILABLE', 'Legacy sessions and tenant sessions are separate.')
+      if (fixedOperation) {
+        if (Object.hasOwn(input, 'host')) throw error(400, 'INVALID_INPUT', 'Fixed session requests do not accept a host.')
+        input = { ...input, host: config.host }
+        await require('../fixed-installation').assertInstallation(profileConfig, dependencies, {
+          allowIncomplete: input.operation === 'setupFixed' || input.operation === 'disconnectFixed'
+        })
+      }
       if (multiTenant && (typeof input.host !== 'string' || !WORKFRONT_HOST.test(input.host))) {
         throw error(400, 'INVALID_INPUT', 'A canonical registered Workfront hostname is required.')
       }
-      const operation = tenantOperation ? input.operation.slice(0, -6) : input.operation
+      const operation = fixedOperation ? input.operation.slice(0, -5) : tenantOperation ? input.operation.slice(0, -6) : input.operation
       const store = await storage()
       if (operation === 'exchange' || operation === 'setup') {
         const token = await tokenRequest({
@@ -194,7 +212,7 @@ function createService (config, dependencies = {}) {
         }, credentials)
         if (operation === 'setup') {
           const setupConfig = config.tenantSetup
-          if (!setupConfig || setupConfig.serviceMode !== 'multiTenant' ||
+          if (!setupConfig || setupConfig.serviceMode !== serviceMode(config) ||
               setupConfig.ownerNamespace !== config.ownerNamespace ||
               !setupConfig.tenantIdentity?.clientIds?.includes(config.clientId)) {
             throw error(503, 'TENANT_SETUP_UNAVAILABLE', 'Organization setup is not configured for this service workspace.')
@@ -203,9 +221,12 @@ function createService (config, dependencies = {}) {
           const services = dependencies.identityServices?.(setupHeaders) ??
             require('../workfront-proxy').createIdentityServices(setupHeaders, setupConfig, fetch, requestId)
           const verified = await verifyWorkfrontIdentity(setupHeaders, input.host, setupConfig, services, true)
-          const connection = await registerWorkfrontConnection(setupConfig, verified, dependencies)
+          const connection = fixed
+            ? await require('../fixed-installation').setupFixed(setupConfig, verified, services.session?.sessionID,
+              credentials.key.toString('hex'), { ...dependencies, fetch, store: undefined })
+            : await registerWorkfrontConnection(setupConfig, verified, dependencies)
           assertRegisteredBinding(connection, verified)
-          await provisionWorkfrontConnection(setupConfig, connection, services.session?.sessionID,
+          if (!fixed) await provisionWorkfrontConnection(setupConfig, connection, services.session?.sessionID,
             credentials.key.toString('hex'), { ...dependencies, fetch })
         }
         const { owner, tenant } = await verifyTokenOwner(token, undefined, input.host, undefined, requestId)

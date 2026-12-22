@@ -5,7 +5,7 @@ const { createOffboardingService } = require('./tenant-offboarding')
 const { TenantSubscriptionStore, createSubscriptionApi, assertProviderSubscription, receiverUrl, TYPES } = require('./tenant-subscriptions')
 const { TenantUploadStore, scopeOf } = require('./workfront-proxy/tenant-storage')
 const { drainSessionPage } = require('./oauth-session/drain')
-const { selection, withSelectedRepository } = require('./database/routing')
+const { withSelectedRepository } = require('./database/routing')
 const { eraseDatabasePage, KINDS } = require('./database/erasure')
 const {
   DeletionStore, eraseFile, receiptBinding, hash, RETENTION_DAYS, EXECUTION_DRAIN_MS,
@@ -187,64 +187,8 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
   }
 
   async function remoteStep (record, api, persist) {
-    const registration = await subscriptions.get(subscriptions.route(record.connection))
-    if (registration && (!registry.matches(registration.data.connection, record.connection) ||
-        registration.data.offboarding?.jobId !== record.jobId || registration.data.claim)) throw changed()
-    if (record.remote === null) {
-      record.remote = { DOCU: [], DOCV: [] }
-      if (registration) {
-        for (const type of TYPES) {
-          const item = registration.data.subscriptions[type]
-          const discovered = await api.find(`${registration.data.receiver}/${registration.data.route}/${type}`)
-          for (const provider of discovered) assertProviderSubscription(provider, registration.data, type, provider.id, true, true)
-          const ids = [...new Set([item.id, ...(item.previousIds ?? []), ...discovered.map(provider => provider.id)].filter(Boolean))]
-          if (ids.length > 64) throw new ProxyError(409, 'SUBSCRIPTION_SCAN_LIMIT', 'Managed subscription inventory exceeds the bounded recovery limit. No subscriptions were removed.')
-          record.remote[type] = ids.map(id => ({ id, state: 'pending', attemptedAt: null }))
-        }
-      } else {
-        await verifyUnconfiguredSubscriptions(record, api)
-      }
-      return
-    }
-    for (const type of TYPES) {
-      const item = record.remote[type].find(item => item.state !== 'removed')
-      if (!item) continue
-      let provider
-      try { provider = await api.get(item.id) } catch (error) {
-        if (error.upstreamStatus !== 404) throw error
-        item.state = 'removed'
-        return
-      }
-      if (!registration) throw changed()
-      assertProviderSubscription(provider, registration.data, type, item.id, true, true)
-      if (item.state === 'intent' && item.attemptedAt + EXECUTION_DRAIN_MS > now()) {
-        record.blockers = ['SUBSCRIPTION_OUTCOME_UNKNOWN']
-        return
-      }
-      item.state = 'intent'
-      item.attemptedAt = now()
-      await persist()
-      await api.remove(item.id)
-      try { await api.get(item.id) } catch (error) {
-        if (error.upstreamStatus !== 404) throw error
-        item.state = 'removed'
-        return
-      }
-      record.blockers = ['SUBSCRIPTION_OUTCOME_UNKNOWN']
-      return
-    }
-    if (registration) {
-      for (const type of TYPES) {
-        const remaining = await api.find(`${registration.data.receiver}/${registration.data.route}/${type}`)
-        if (remaining.length) {
-          // A changed inventory is not proof of absence, and never authorizes adopting another callback.
-          for (const provider of remaining) assertProviderSubscription(provider, registration.data, type, provider.id, true, true)
-          record.remote = null
-          return
-        }
-      }
-    } else await verifyUnconfiguredSubscriptions(record, api)
-    record.phase = 'fencing'
+    return require('./managed-subscription-cleanup').remoteSubscriptionStep(
+      config, registry, subscriptions, record, api, persist, now)
   }
 
   async function verifyUnconfiguredSubscriptions (record, api) {
@@ -260,10 +204,8 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
   async function fence (record) {
     let current = await reread(record.connection)
     if (!current.data.offboarding.erasureFencedAt) {
-      const selectedStore = await selection(config, record.connection, deps)
-      record.storage = selectedStore.marker ? 'database' : 'files'
+      record.storage = 'database'
       await withSelectedRepository(config, record.connection, deps, async repository => {
-        if (!repository) return
         const control = await repository.read('controls', 'authority')
         if (control.value.writers?.length || control.value.disposal) throw changed()
       })
@@ -275,8 +217,8 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
       }, current.etag)
       current = await reread(record.connection)
     } else if (record.storage === null) {
-      const selectedStore = await selection(config, record.connection, deps)
-      record.storage = selectedStore.marker ? 'database' : 'files'
+      await withSelectedRepository(config, record.connection, deps, () => {})
+      record.storage = 'database'
     }
     if (current.data.offboarding.erasureFencedAt + EXECUTION_DRAIN_MS > now()) {
       record.blockers = ['EXECUTIONS_DRAINING']
@@ -311,7 +253,7 @@ function createTenantDeletionService (config, registry, dependencies = {}) {
             !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/(?:staging|sealed)$/i.test(key.slice(prefix.length)))) throw changed()
         for (const key of keys.slice(0, 20)) await eraseFile(ledger, key)
         // Deleting bounded pages from the exact connection prefix drains even truncated SDK listings.
-        if (!keys.length) record.phase = record.storage === 'database' ? 'removing_database' : 'removing_configuration'
+        if (!keys.length) record.phase = 'removing_database'
         break
       }
       case 'removing_database':

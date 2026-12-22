@@ -894,11 +894,8 @@ test('deployment protects environment-referenced secret defaults and never bundl
     })
     const generated = configurations['oauth-session']
     assert.deepEqual(Object.keys(generated).sort(),
-      ['clientId', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'serviceMode',
-        ...(serviceMode === 'multiTenant' ? ['tenantSetup'] : []), 'timeout'])
-    if (serviceMode === 'multiTenant') {
-      assert.deepEqual(generated.tenantSetup, configurations['workfront-proxy'])
-    }
+      ['clientId', 'database', 'host', 'imsOrg', 'origins', 'ownerNamespace', 'runtimeNamespace', 'serviceMode', 'tenantSetup', 'timeout'].sort())
+    assert.deepEqual(generated.tenantSetup, configurations['workfront-proxy'])
     const bundled = JSON.stringify(generated)
     for (const secret of Object.values(privateValues)) {
       assert.ok(!bundled.includes(secret), 'Session configuration must not contain secrets')

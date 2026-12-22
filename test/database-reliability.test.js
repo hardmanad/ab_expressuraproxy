@@ -39,11 +39,10 @@ async function cleanupConnection (h, number) {
   const context = { ...await h.registry.activateConnection(pending.organizationId, pending.connectionId), owner: hash(`owner-${number}`) }
   const ledger = new TenantUploadStore(h.config, context, h.files, h.fetch)
   const id = randomUUID()
-  await ledger.fenceMigration(id, Date.now() - 720001)
   await new TenantMetadataRepository(h.client, h.config, context, h.registry).insert('controls', 'authority', {
     authority: 'database', state: 'active', migrationId: id, verified: true, schemaVerified: 1, reservations: [], writers: []
   })
-  await ledger.completeMigration(id)
+  await ledger.initializeAuthority({ id, fencedAt: Date.now(), phase: 'database' })
   return context
 }
 
@@ -190,10 +189,9 @@ test('twenty-five failed bindings cannot starve a later healthy tenant and are d
   const repository = new TenantMetadataRepository(h.client, h.config, bad, h.registry)
   const id = randomUUID()
   const ledger = new TenantUploadStore(h.config, bad, h.files, h.fetch)
-  await ledger.fenceMigration(id, Date.now() - 720001)
   await repository.insert('controls', 'authority', { authority: 'database', state: 'active',
     migrationId: id, verified: true, schemaVerified: 1, reservations: [], writers: [] })
-  await ledger.completeMigration(id)
+  await ledger.initializeAuthority({ id, fencedAt: Date.now(), phase: 'database' })
   for (let index = 0; index < 25; index++) await repository.insert('events', hash(String(index)), {
     state: 'pending', availableAt: Date.now() - 1000, acceptedAt: Date.now() - 1000,
     type: 'DOCV', digest: 'f'.repeat(64), seconds: 1800000000, nano: index, attempts: 0, after: ''

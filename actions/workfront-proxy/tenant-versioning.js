@@ -1,4 +1,3 @@
-const { createHash } = require('node:crypto')
 const { ProxyError } = require('./validation')
 const { UUID } = require('./storage')
 const { validate, createVersioningService } = require('./versioning')
@@ -8,8 +7,6 @@ const ID = /^[a-fA-F0-9]{32}$/
 const HASH = /^[a-f0-9]{64}$/
 const only = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => fields.includes(key))
-const conflict = () => new ProxyError(409, 'VERSION_CONFLICT', 'Submission progress changed. Refresh before continuing.')
-const digest = value => value === undefined ? null : createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
 function validateTenantInput (input) {
   validate(input)
@@ -39,9 +36,9 @@ function validResult (value, kind) {
 
 function validRecords (records) {
   if (!only(records, ['group', 'operation', 'target'])) return false
-  for (const [kind, limit] of [['group', 50], ['operation', 256], ['target', 256]]) {
+  for (const kind of ['group', 'operation', 'target']) {
     const entries = records[kind]
-    if (!Array.isArray(entries) || entries.length > limit ||
+    if (!Array.isArray(entries) ||
         new Set(entries.map(entry => kind === 'target' ? entry?.id : entry?.owner + ':' + entry?.id)).size !== entries.length) return false
     for (const entry of entries) {
       if (!only(entry, ['id', 'owner', 'value']) || !HASH.test(entry.owner ?? '') ||
@@ -82,57 +79,21 @@ class TenantVersionStore {
 
   async read (kind, identifier) {
     const storage = await this.uploads.storage()
-    if (storage.readVersionRecord) return storage.readVersionRecord(kind, identifier, this.owner)
-    const { data } = await storage.read()
-    const entry = data.versioning?.[kind].find(item => item.id === identifier &&
-      (kind === 'target' || item.owner === this.owner))
-    return { value: entry?.value ?? null, etag: digest(entry) }
+    return storage.readVersionRecord(kind, identifier, this.owner)
   }
 
   async write (kind, identifier, value, etag) {
     const storage = await this.uploads.storage()
-    if (storage.writeVersionRecord) {
-      return (await storage.writeVersionRecord(kind, identifier, value, etag, this.owner)).revision
-    }
-    return storage.edit(data => {
-      const records = data.versioning ??= { group: [], operation: [], target: [] }
-      const entries = records[kind]
-      const index = entries.findIndex(item => item.id === identifier && (kind === 'target' || item.owner === this.owner))
-      const existing = index < 0 ? undefined : entries[index]
-      if (digest(existing) !== etag || (existing && existing.owner !== this.owner)) throw conflict()
-      if (index < 0 && entries.length >= (kind === 'group' ? 50 : 256)) {
-        throw new ProxyError(507, 'TENANT_VERSION_QUOTA_EXCEEDED', 'Retained version capacity is full. Publisher lifecycle cleanup is required.')
-      }
-      const entry = { id: identifier, owner: this.owner, value }
-      if (index < 0) entries.push(entry)
-      else entries[index] = entry
-      return digest(entry)
-    }, { admission: kind === 'group' || value.state === 'writing' })
+    return (await storage.writeVersionRecord(kind, identifier, value, etag, this.owner)).revision
   }
 
   async completeAttachment (input, operation, operationETag, targetETag) {
-    const storage = await this.uploads.storage()
-    if (storage.writeVersionRecord) {
-      await time('attachment.confirm-operation', () => this.write('operation', input.operationId, operation, operationETag))
-      await time('attachment.track', () => this.uploads.confirmVersionAttachment(operation.result, input.submissionId))
-      if (input.documentId) {
-        await time('attachment.complete-target', () => this.write('target', input.documentId,
-          { operationId: input.operationId, state: 'completed' }, targetETag))
-      }
-      return
+    await time('attachment.confirm-operation', () => this.write('operation', input.operationId, operation, operationETag))
+    await time('attachment.track', () => this.uploads.confirmVersionAttachment(operation.result, input.submissionId))
+    if (input.documentId) {
+      await time('attachment.complete-target', () => this.write('target', input.documentId,
+        { operationId: input.operationId, state: 'completed' }, targetETag))
     }
-    return time('attachment.complete-checkpoint', () => storage.edit(data => {
-      const saved = data.versioning?.operation.find(item => item.id === input.operationId && item.owner === this.owner)
-      if (!saved || digest(saved) !== operationETag || saved.value.state !== 'writing' ||
-          saved.value.kind !== 'attachVersion' || operation.owner !== this.owner ||
-          saved.value.fingerprint !== operation.fingerprint) throw conflict()
-      const target = input.documentId ? data.versioning.target.find(item => item.id === input.documentId) : undefined
-      if (input.documentId && (!target || target.owner !== this.owner || digest(target) !== targetETag ||
-          target.value.operationId !== input.operationId || target.value.state !== 'writing')) throw conflict()
-      this.uploads.confirmVersionAttachmentInLedger(data, operation.result, input.submissionId)
-      saved.value = operation
-      if (target) target.value = { operationId: input.operationId, state: 'completed' }
-    }))
   }
 }
 

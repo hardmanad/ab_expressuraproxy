@@ -74,7 +74,7 @@ async function dispatchWorker (config, input, fetch, environment = process.env) 
 }
 
 function createUploadService (config, dependencies = {}) {
-  const tenant = serviceMode(config) === 'multiTenant' ? dependencies.tenant : undefined
+  const tenant = require('../service-profile').sharedEngine(config) ? dependencies.tenant : undefined
   if (!tenant) requireSingleTenant(config, 'TENANT_UPLOADS_UNAVAILABLE', 'Tenant-scoped staging, quotas and private workers are not configured.')
   if (tenant) {
     require('./tenant-storage').scopeOf(config, tenant.context)

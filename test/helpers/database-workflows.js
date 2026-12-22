@@ -6,6 +6,7 @@ const { COLLECTIONS, ensureIndexes } = require('../../actions/database/schema')
 const { DatabaseTenantWorkflowStore } = require('../../actions/database/workflows')
 const { createTenantUploadService } = require('../../actions/workfront-proxy/tenant-uploads')
 const { createTenantVersioningService } = require('../../actions/workfront-proxy/tenant-versioning')
+const { TenantUploadStore } = require('../../actions/workfront-proxy/tenant-storage')
 
 const config = {
   serviceMode: 'multiTenant', ownerNamespace: 'synthetic-db-workflow',
@@ -27,23 +28,10 @@ const metadata = () => ({
   operation: 'prepareUpload', fileName: 'export.png', contentType: 'image/png', sizeBytes: 3, submissionId: randomUUID()
 })
 
-async function harness () {
+function databaseHarness () {
   const collections = new Map()
   const calls = []
   const hooks = {}
-  const blobs = new Map()
-  const documents = new Map()
-  const approvals = new Map()
-  const dispatches = []
-  const providerWrites = []
-  let serial = 0
-  let suspended = false
-  const registry = {
-    async assertActiveConnection () {
-      if (suspended) throw Object.assign(new Error('fenced'), { code: 'TENANT_CONNECTION_SUSPENDED' })
-    },
-    async assertCheckpointConnection () {}
-  }
   const get = (record, key) => key.split('.').reduce((value, field) => value?.[field], record)
   const matches = (record, filter) => Object.entries(filter).every(([key, value]) => {
     if (key === '$or') return Array.isArray(value) && value.some(branch => matches(record, branch))
@@ -130,6 +118,42 @@ async function harness () {
         }
       }
     }
+  }
+  return { collections, calls, hooks, client }
+}
+
+async function initializeAuthority (client, selected, ctx, registry, files, fetch) {
+  await ensureIndexes(client)
+  const repository = new TenantMetadataRepository(client, selected, ctx, registry)
+  let authority = await repository.read('controls', 'authority')
+  if (!authority) {
+    await repository.insert('controls', 'authority', {
+      authority: 'database', state: 'active', migrationId: randomUUID(), verified: true,
+      schemaVerified: 1, reservations: [], writers: []
+    })
+    authority = await repository.read('controls', 'authority')
+  }
+  const layout = new TenantUploadStore(selected, ctx, files, fetch)
+  if (!(await layout.readAuthority()).marker) {
+    await layout.initializeAuthority({ id: authority.value.migrationId, phase: 'database', fencedAt: Date.now() })
+  }
+  return authority.value.migrationId
+}
+
+async function harness () {
+  const { collections, calls, hooks, client } = databaseHarness()
+  const blobs = new Map()
+  const documents = new Map()
+  const approvals = new Map()
+  const dispatches = []
+  const providerWrites = []
+  let serial = 0
+  let suspended = false
+  const registry = {
+    async assertActiveConnection () {
+      if (suspended) throw Object.assign(new Error('fenced'), { code: 'TENANT_CONNECTION_SUSPENDED' })
+    },
+    async assertCheckpointConnection () {}
   }
   await ensureIndexes(client)
   const files = {
@@ -242,4 +266,4 @@ async function harness () {
   }
 }
 
-module.exports = { harness, config, context, metadata, projectId }
+module.exports = { harness, databaseHarness, initializeAuthority, config, context, metadata, projectId }

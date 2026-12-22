@@ -5,6 +5,29 @@ Implemented in `expressuraproxy/workfront-proxy`, with private
 New code must be deployed before calling these operations. Use the web-action
 URL reported by your deployment; there is no public worker URL.
 
+## Supported deployment profiles
+
+Fresh self-hosted (`singleTenant`) and publisher-hosted (`multiTenant`) use the
+same connection-scoped Database upload/version/approval engine. Fixed setup must
+be fully ready first. Both profiles require verified Database workflow authority;
+legacy Files-backed tenant tracking and its migration commands are not supported.
+
+Both individual OAuth options receive a real verified connection binding. Use
+the common `getTenantSubmissionContext` capability response: worker attachment,
+concurrency, content types and inline ceiling are negotiated, not assumed.
+Individual Workfront grants equal the invocation bearer; manual/sessionID
+connections below are legacy low-level contracts, not supported product sign-in.
+Default caps remain three executing uploads per individual and six per connection
+(validated 1 <= perUser <= perTenant <= 50). Database removes legacy lifetime
+256-intent/50-group limits, not live byte/reservation quotas, request/metadata
+limits or ordinary per-document Express metadata limits.
+
+The complete UTF-8 inline JSON, including base64/target fields, must fit 64 KiB.
+Larger requests stage binaries and use worker attachment with document-confirmed
+completion. Unknown inline/provider outcomes never cause staged fallback/replay.
+Uninstall preparation fences new work but retains durable outcome/event recovery
+and all local tracking. See [fixed setup/cleanup contracts](docs/REFERENCE.md#fixed-installation-contracts).
+
 ## Authentication and identity
 
 Every control-plane operation is POST JSON with:
@@ -166,8 +189,7 @@ target; different bytes or targets cannot reuse it. A repeated completed
 submission returns its confirmed result without another provider POST.
 
 Inline and staged worker attachments share the same completion coordinator.
-On Files, the completed operation, tracked attachment and optional completed DOCV
-target lock commit atomically in one conditional ledger write. Database retains
+Database retains
 ordered operation/tracking/target writes, using the original claim revisions
 without redundant completion rereads. Ownership and target-lock checks remain
 mandatory; completion is never reported from a partial or rejected checkpoint.
@@ -332,7 +354,7 @@ Polling is safe; if it times out, retain identifiers and reconcile, do not
 automatically call finish with a new transfer.
 Ordinary polls use owner-scoped metadata reads, not ledger-write permits.
 Actual stale transitions are conditionally persisted against fresh state;
-Database reservation recovery, erasure fences and migration guards remain.
+Database reservation recovery, erasure fences and verified authority guards remain.
 
 States: `queued`, `uploading` (including sealing), `completed`, `failed`,
 `outcomeUnknown`. Only completed includes a confirmed handle. Failed/unknown
@@ -395,7 +417,7 @@ direct PUT. Actual size is verified before transfer, and unsubmitted staging
 is removed after allocation/capability expiry. This is not a physical storage
 quota enforcement claim.
 
-For multitenant submissions, both storage implementations atomically enforce the
+For connection-scoped submissions, Database atomically enforces the
 configured execution caps (`1 <= per-user <= per-tenant <= 50`); all byte and
 allocation quotas remain independent. Existing action configurations without
 these fields retain the old 1/user and 2/connection caps until rebuilt.
@@ -404,9 +426,9 @@ to add `upload.concurrency: { perUser, perTenant }`. Omit the flag for the
 original response shape. Deploy the backend before the updated add-on; future
 cap tuning requires only backend configuration/deployment. Tune while idle
 because upload-policy changes invalidate existing readiness revisions.
-Files tenant-ledger and metadata-permit updates retry only confirmed metadata
-conflicts, up to 16 attempts; Workfront writes and uncertain outcomes are never
-automatically replayed. The existing eight-metadata-writer bound is unchanged.
+Database conditional updates retain their bounded retries; Workfront writes and
+uncertain outcomes are never automatically replayed. Live byte, allocation and
+execution quotas remain independent of retained history size.
 
 The 100 MiB limit is a conservative deployment policy, **not a verified
 Workfront maximum**. Files documents 200 GB objects; Runtime has 1 MiB

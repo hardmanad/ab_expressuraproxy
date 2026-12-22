@@ -5,6 +5,95 @@ This reference retains the detailed contracts, operational procedures and
 implementation notes. Historical live-verification statements below are not
 certification of a new workspace; verify your own deployment before release.
 
+## Fixed installation contracts
+
+`SERVICE_MODE=singleTenant` is the fresh self-hosted profile. Both supported
+profiles share connection-scoped Database workflows; the policy remains
+`experimental-registration-v1`. Files holds immutable profile/routing markers,
+encrypted individual sessions/subscription secrets and temporary binaries,
+not a fixed-mode lifetime workflow ledger. Database readiness diagnostics alone
+do not certify connection authority. Fixed authority requires the matching Files
+routing marker and verified Database control; no missing/unavailable Database
+fallback is permitted. Historical single-tenant/manual-token instructions below
+describe legacy installations only, not a supported migration/product workflow.
+
+Public actions retain `{requestId,data}` / `{requestId,error}` envelopes,
+exact-origin CORS, strict raw JSON and individual authorization. Request mode,
+hostname, organization, customer, namespace and storage overrides are rejected.
+Normal fixed requests set `x-gw-ims-org-id` to the configured organization and
+`x-workfront-access-token` equal to the invocation bearer token.
+
+Workfront proxy fixed setup/panel bodies:
+
+```json
+{"operation":"setupFixed"}
+{"operation":"connectFixed"}
+{"operation":"getFixedSetupStatus"}
+{"operation":"checkTenantSubscriptionHealth"}
+{"operation":"repairTenantSubscriptions"}
+```
+
+All authenticate the current individual bearer; setup/repair/health require a
+Workfront system administrator. Setup enrolls Database and confirms both managed
+subscriptions. Connect requires fully ready installation. Setup/connect return
+the existing registered descriptor:
+`{serviceMode:"singleTenant",registered:true,tenantId,connectionId,imsOrgId,
+workfrontHost,submission:{allowed:false,code,message,deliveryStatus:"unverified"}}`.
+The existing `getTenantContext` and `getTenantSubmissionContext` negotiate normal
+capabilities/readiness after setup, using the same bodies as publisher clients.
+Status returns exactly `{serviceMode:"singleTenant",workfrontHost,imsOrgId,
+ready:boolean,isAdmin:boolean}`. Neither activation alone nor one subscription
+marks setup ready; actual webhook delivery remains separately unverified.
+
+Remembered-session bodies (no bearer/host in session JSON):
+
+```json
+{"operation":"setupFixed","code":"...","codeVerifier":"...","redirectUri":"https://express.adobe.com/static/oauth-redirect.html"}
+{"operation":"exchangeFixed","code":"...","codeVerifier":"...","redirectUri":"https://express.adobe.com/static/oauth-redirect.html"}
+{"operation":"resumeFixed","sessionId":"..."}
+{"operation":"disconnectFixed","sessionId":"..."}
+```
+
+Responses preserve the tenant-session envelope:
+`{sessionId,sessionExpiresAt,access_token,token_type:"Bearer",expires_in,connection}`,
+with `connection.serviceMode:"singleTenant"`. Disconnect returns
+`{disconnected:true}`. Setup uses a freshly exchanged individual administrator
+grant, not a shared admin token. Panel-only SPA sign-in stores no refresh grant.
+Wrong binding/origin/client and replaced connection fail closed. Do not replay
+an uncertain code exchange/refresh; start a new OAuth authorization.
+
+### Subscription-only uninstall preparation
+
+Fresh individual administrator bearer authorization is required on every call:
+
+```json
+{"operation":"getFixedCleanup"}
+{"operation":"startFixedCleanup","idempotencyKey":"<UUID>"}
+{"operation":"continueFixedCleanup","jobId":"<UUID>"}
+```
+
+Exact response `data`:
+`{serviceMode:"singleTenant",workfrontHost,imsOrgId,jobId:UUID|null,
+phase:"idle"|"draining"|"removing"|"completed",blockers:string[],
+subscriptionsRemoved:boolean}`. `jobId` is null only in idle. Completion has
+no blockers and `subscriptionsRemoved` is true iff completed. No browser
+host/organization/connection/revision is accepted. Conditional Files revisions
+fence competing operations internally. Persist an idempotency UUID per confirmed
+attempt; after unknown writes read status, then continue the same job.
+
+The installation marker durably enters terminal `uninstalling` before registry,
+session/subscription/metadata/Database fences or provider deletion. Bounded
+continuations drain safely cancellable work, wait for outstanding capabilities
+and executions, and block on uncertain provider outcomes/events. Callback
+inventory/removal reuses publisher deletion ownership verification, but fixed
+cleanup never erases Files/Database, documents, approvals or unrelated callbacks.
+DELETE intent is persisted before remote writes; uncertain fixed DELETE is never
+replayed, even after elapsed time. Reconcile provider absence on the same job.
+Accepted webhook events/outcome recovery remain durable during draining.
+Terminal `subscriptionsRemoved` persists across redeployment; reinstall in a fresh
+workspace. Operator project/resource deletion and its retention semantics require
+separate platform verification, not an immediate-erasure claim.
+
 ## Reference navigation
 
 - [Scheduled job diagnostics](#scheduled-job-diagnostics)
@@ -13,8 +102,8 @@ certification of a new workspace; verify your own deployment before release.
 - [Switching existing workspaces](#switching-app-builder-workspaces-locally)
 - [Multi-tenant implementation status](#multi-tenant-implementation-status)
 - [Credentials and configuration details](#project-credentials-and-services)
-- [Database enrollment and migration](#database-reliability-migration-per-connection-rollout)
-- [Existing Files-connection migration protocol](#explicit-operator-protocol)
+- [Database enrollment and authority](#database-only-enrollment-and-authority)
+- [Private Database maintenance](#explicit-operator-protocol)
 - [Optional single-tenant deletion subscriptions](#deletion-confirmed-shared-link-cleanup-optional)
 - [OAuth code exchange](#oauth-code-exchange)
 - [Persistent OAuth sessions](#persistent-oauth-web-app-sessions)
@@ -275,16 +364,13 @@ Successful validated DOCU/DOCV responses are confirmed with one terminal
 operation write instead of separate confirmed/completed writes and a redundant
 post-write document GET. Existing confirmed journals remain readable/reconcilable.
 Both staged workers and inline uploads now share consolidated attachment
-completion. Files commits the completed operation, attached intent and optional
-completed DOCV target lock in one conditional ledger write instead of two or
-three. Database keeps its ordered cross-record checkpoints but uses the revisions
+completion. Database keeps its ordered cross-record checkpoints but uses the revisions
 returned by the original claims, avoiding redundant operation/target rereads.
 Ownership, conditional revisions, fresh pre-write access checks and target locks
-remain enforced; rejected writes never report partial completion. A lost Files
-acknowledgment leaves all completion records committed together, so reconciliation
-can recover without another Workfront POST. `attachment.complete` measures the
-shared completion boundary; `attachment.complete-checkpoint` measures the atomic
-Files write. This does not change export timing or the staged upload handoff.
+remain enforced; rejected writes never report partial completion. Lost Database
+acknowledgements require reconciliation without another Workfront POST.
+`attachment.complete` measures the shared completion boundary. This does not
+change export timing or the staged upload handoff.
 Claims, DOCV target locks, fresh pre-write checks and unknown-outcome protection
 remain. Upload admission reuses its wrapper's validated readiness lease once,
 within that invocation; later pre-write checks remain fresh. Metadata-only group
@@ -297,10 +383,7 @@ File pipelines and up to two per-document approvals overlap. Approvals can start
 as soon as that document is attached. One frontend coordinator serializes all group
 checkpoints and Express receipt writes, drains already-started pipelines after
 failure without starting further uploads or approvals, and retains partial
-progress. Legacy single-tenant checkpoint and approval scheduling remain unchanged.
-Files ledger edits and metadata-writer permit claims/releases allow at most
-16 attempts on confirmed conditional-write conflicts, sized for acquisition and
-release of the existing eight permits. Unknown writes and provider operations
+progress. Both profiles use this same pipeline. Unknown writes and provider operations
 are not replayed; session/subscription permit retry budgets are unchanged.
 Return application logger levels to `info` and disable these debug timing
 records after the investigation.
@@ -658,9 +741,9 @@ The phases are:
 
 1. Revoke all owners' tenant sessions through exhaustive hash-prefix traversal;
    wait for canonical session, subscription and metadata writers. Unknown Files
-   write acknowledgements retain nonexpiring permits. This includes upload
-   ledger, inbox and revocation-marker writes, not just remembered grants.
-2. Cancel unclaimed queued work and assess the selected Files/Database store.
+   write acknowledgements retain nonexpiring permits for session and subscription
+   configuration, not just remembered grants.
+2. Cancel unclaimed queued work and assess verified Database tracking.
    Running/unknown upload, attachment, approval and version outcomes remain
    blockers; no provider write is replayed to empty the queue. Wait for recorded
    upload capabilities and the initial 12-minute execution drain.
@@ -685,7 +768,7 @@ The phases are:
    use one conditional bulk deletion query per bounded page and verify absence. All nine
    collections are covered, controls last. No shared collection is dropped.
 6. Only after Database/workflow absence, remove subscription secrets/inbox and
-   the legacy ledger/routing marker. Keep canonical/ownership fences until this
+   the immutable routing marker and any archived inbox. Keep canonical/ownership fences until this
    scope is drained; then conditionally remove the canonical binding and old
    claim and replace the journal with the minimal receipt. Interrupted final
    removal remains discoverable. New reservations are denied while the old
@@ -851,9 +934,9 @@ connection, not a global batch. Reusing the stored key with a different revision
 is a conflict; a new key does not replace an existing job.
 
 Start and identical start retries select storage from the durable Files marker.
-For a Database-backed connection they apply the same job's Database authority
+They apply the same job's verified Database authority
 fence before returning. Missing credentials, unavailable Database or an
-unfinished migration is an explicit error, never a Files fallback. The canonical
+incomplete authority marker is an explicit error, never a Files fallback. The canonical
 job/suspension may already be durable: read status, resolve the failure and
 resume the original start input rather than creating a replacement job.
 
@@ -919,28 +1002,10 @@ removing `SUBSCRIPTION_DRAIN_UNVERIFIED`. Both storage backends retain
 `REMOTE_CLEANUP_AUTHORIZATION_REQUIRED` and `RETENTION_POLICY_REQUIRED`;
 `readyForRemoval` remains false. This is local preparation, not remote cleanup.
 
-The explicit reconciliation POST returns HTTP 202. For Files-backed connections,
-it conditionally seals the
-exact connection's upload ledger and event inbox with its immutable job ID and
-fence timestamp. Even an absent ledger/inbox receives a durable fence: an
-already-running caller cannot recreate it through an old `If-None-Match: *`.
-An admission write that read before fencing must lose its ETag race and recheck
-the fence on retry. Version-group saves and new version-operation/target claims
-also use admission writes.
-
-Uploads still in `queued` state are cancelled in the same ledger commit:
-they become `failed` with `TENANT_OFFBOARDING_CANCELLED`, and their intents,
-files and references remain retained. A worker that already claimed a transfer
-has changed it to `uploading`; its work is **not** cancelled or replayed.
-Attachments, approvals, unknown outcomes and subscription provisioning are not
-retried automatically. Provider-result checkpoints and inbox-consumption
-checkpoints remain writable and preserve the local fences.
-
-The coordinator reads bounded canonical point records, never Files listing or
-customer provider APIs. For Database-backed connections it uses the selected
+The explicit reconciliation POST returns HTTP 202. The coordinator uses the selected
 repository to fence authority, recover metadata writers, cancel at most 100
 unclaimed queued intents per call and query exact connection-scoped counts.
-It never assesses the stale Files ledger after cutover. Registry jobs, encrypted
+It never assesses historical Files tracking. Registry jobs, encrypted
 sessions, subscription configuration, routing markers and binaries remain in
 Files; workflow metadata, events and evidence use Database.
 
@@ -950,7 +1015,7 @@ returns it as `data.drain` on reconciliation/status responses. This includes:
 - `checkedAt`, observed `capabilityExpiresAt` (or null), and `readyForRemoval: false`;
 - counts of queued/cancelled/running/uncertain uploads, pending attachments,
   approvals and version operations (including unresolved target locks);
-- retained intents, pending inbox events, subscription operation claims,
+- retained intents, pending Database events, subscription operation claims,
   uncertain subscription phases and distinct current/previous managed IDs
   **as counts only**, without the IDs or secrets;
 - finite blocker codes for outstanding work, capabilities and events, plus
@@ -960,8 +1025,8 @@ returns it as `data.drain` on reconciliation/status responses. This includes:
 
 These are **last-observed, nontransactional counts**, not a snapshot or proof of
 draining. Workflow/history counts are nonnegative safe integers, not the old
-Files ledger's lifetime quotas: Database histories can exceed 256 intents/events
-or 512 version operations. Existing Files storage bounds and live admission
+historical Files ledger's lifetime quotas: Database histories can exceed 256 intents/events
+or 512 version operations. Binary storage bounds and live admission
 quotas remain unchanged. Invalid Database assessments are rejected before
 writing canonical job progress.
 
@@ -1344,33 +1409,31 @@ https://<namespace>.adobeioruntime.net/api/v1/web/expressuraproxy/workfront-dele
 
 Clients cannot select it. Deploy the updated receiver and Workfront action
 together before using the button. The receiver has `provide-api-key:true` for
-private Files access, `final:true`, and activation logs disabled. Legacy
-singleTenant configuration, receiver URL and token contract remain unchanged.
+private Files configuration access, `final:true`, and activation logs disabled.
+Both profiles use the managed connection-bound receiver.
 
 Tenant ingress validates the exact route, per-subscription secret, active registry
 identity/claim, customer, subscription ID and strict v2 DELETE schema for the
-entire batch before writing. A single conditional inbox write durably commits
-minimal ID digests/type/source times and first/last-observed delivery for that
-subscription before 200. No fire-and-forget worker or self-ping is used. The
+entire batch before writing. Database durably commits minimal ID
+digests/type/source times before 200. No Files event inbox, fire-and-forget worker
+or self-ping is used. The
 3.5-second cancellation budget covers ingress storage transports; real Runtime
-cold-start/Files credential-initialization performance must still be measured
+cold-start/credential-initialization performance must still be measured
 against Workfront's five-second requirement.
 
-The provisional unmatched inbox is capped at 256 unique document/version digests
-and 128 KiB per connection, with 24-hour logical expiry. Replay/older events do
-not replace newer evidence. Incoming events and setup provisioning prune
-expired entries. Overflow, conflicting writes and non-durable writes return
-non-2xx for Workfront retry; full deleted-object payloads are not retained.
-Scheduled physical erasure for idle tenants, tracked-asset matching/private
-processing, restoration/gap handling and production capacity/retention approval
-remain release gates. This is not a permanent archive or a usable deletion-proof
-lookup; tenant proof queries remain disabled.
+Accepted unmatched events remain in Database without age expiry. Replay/older
+events do not replace newer evidence. Non-durable writes return non-2xx for
+Workfront retry; full deleted-object payloads are not retained. Bounded background
+processing matches only exact server-confirmed attachments and retains immutable
+evidence. Restoration/gap handling and live production capacity/retention
+verification remain release gates.
 
 A successful response reports `registrationStatus:"registered"`, both
 `subscriptions[]` with `checkedAt`, `deliveryStatus:"unverified"|"observed"` and
-nullable `firstObservedAt`, and **`submissionAllowed:false`**. Delivery becomes
-observed only after a genuine authenticated event is durably accepted, separately
-for DOCU and DOCV. An old observation does not prove ongoing health. Provider
+nullable `firstObservedAt`, and **`submissionAllowed:false`**. These delivery
+fields reflect read-only archived subscription observations; new accepted events
+are recorded in Database, not the Files inbox. An old observation does not prove
+ongoing health. Provider
 registration is reread on each explicit setup/recheck; there is no unattended
 administrator grant or background health/repair service yet.
 
@@ -1612,7 +1675,7 @@ the connector is not certified for commercial multi-tenant use.
 Legacy remembered-session, upload/worker and deletion
 lookup paths remain unavailable instead of reading/writing shared development
 records. The multi-tenant webhook accepts only its separate authenticated
-connection/object routes and bounded private inbox, never the legacy receiver
+connection/object routes and durable Database event records, never the legacy receiver
 contract or deletion-proof namespace.
 
 ### Experimental reuse of the existing approval connector
@@ -1716,20 +1779,18 @@ Responses bind the result to tenant/connection/org/host; the frontend rejects
 substituted or unscoped responses.
 
 The existing version coordinator is reused with a tenant-only adapter, never
-the legacy version store. Groups, operation journals and target locks live in
-the scoped upload control ledger, bounded per connection to 50 groups, 256
-operations, 256 target locks and the existing shared 512 KiB metadata ceiling.
-Those pre-cutover Files bounds are unchanged. Only the separately injected,
-default-off Database cutover removes the lifetime count ceilings.
+the legacy version store. Groups, operation journals and target locks are
+independent connection-scoped Database records, without the old Files ledger's
+lifetime group/intent count limits.
 Groups/operations are individual-owned; document locks coordinate the whole
-connection. Per-record fingerprints plus conditional ledger commits protect
+connection. Per-record fingerprints plus conditional Database revisions protect
 concurrent revisions without an organization-wide index or listing customers.
 Retained records survive temporary binary cleanup; lifecycle reclamation remains
 production work and capacity exhaustion rejects explicitly.
 
 Only current-user, server-confirmed attachments may be enrolled in groups or
 targeted for version operations. Exact submission/document/version/project
-associations are checked against the trusted ledger. Untracked external heads,
+associations are checked against verified Database tracking. Untracked external heads,
 superseded versions, foreign owners/connections and browser destination overrides
 fail closed. New first submissions use this coordinator to create tracked DOCUs;
 version updates create DOCVs on the same target. Project ESM checks and
@@ -1740,7 +1801,7 @@ Recall requires the exact pending approval, editable access and the verified
 current requester, rechecked immediately before DELETE. Pending/unknown states
 block version writes. Durable operation/target claims precede mutations;
 confirmed returned attachment IDs are journaled before secondary reads and
-enrolled in the tenant attachment ledger before completion. Lost storage
+enrolled in Database attachment tracking before completion. Lost storage
 acknowledgements can reconcile server-confirmed results without another POST.
 Unconfirmed provider writes remain unknown and cannot authorize replay.
 
@@ -1752,7 +1813,7 @@ are not silently migrated. Explicit group-link removal changes shared Express
 metadata only, not remote assets, approval state or retained operation journals.
 Tenant history never calls the legacy deletion-proof cleanup path.
 
-Rebuild/deploy all shared-ledger consumers together, including the Workfront
+Rebuild/deploy all workflow consumers together, including the Workfront
 proxy, private upload worker and approval proxy, then rebuild/reload the panel and
 Document Sandbox. No new environment settings, secrets or subscriptions are
 required. The publisher should test a new first submission, pending-approval
@@ -1761,7 +1822,7 @@ new approval/Frame.io review, and persistence after reopening Express. No
 deployment, upload or recall was performed by the assistant.
 
 Deploy while uploads/submissions are idle; older backend readers reject the new
-ledger fields, so rollback requires compatible readers rather than deleting
+tracking fields, so rollback requires compatible readers rather than deleting
 tracking. Offline validation passed 138 targeted backend tests, backend syntax
 checks, 186 frontend tests, typecheck and the hardened build. Existing bundle-size
 warnings remain.
@@ -1775,19 +1836,19 @@ customer verification resolves the immutable connection. No browser host,
 organization, owner or enrollment override is accepted.
 
 Processing is bounded and on demand in this authenticated lookup, not in the
-3.5-second webhook ingestion path. It reads the connection's validated registration,
-bounded inbox and scoped retained attachment ledger. Only exact server-confirmed
-attachments can match; early events remain buffered until tracking is confirmed.
+3.5-second webhook ingestion path. Database retains events and exact matching
+evidence, with unattended bounded matching and recovery. Only server-confirmed
+attachments can match; early events remain retained until tracking is confirmed.
 DOCU matches that document's tracked versions; DOCV matches only the exact version.
 Pre-attachment events are not adopted. Unknown attachment outcomes stay untracked.
 
-For matched assets, the latest event time/type is journaled on the retained intent
-before the corresponding inbox entry is consumed. CAS retries preserve concurrent
-events; a newer notification cannot be consumed using an older snapshot. Failed
+For matched assets, immutable evidence and the latest event time/type are
+checkpointed on the retained Database intent before the accepted job completes.
+CAS retries preserve concurrent events. Failed
 or uncertain commits never return successful evidence or discard uncommitted
-tracking. Matched evidence survives temporary binary cleanup. Unmatched digests
-retain the existing 256-entry/24-hour logical-expiry bound; overflow still rejects
-for provider retry. No global or legacy deletion archive is consulted.
+tracking. Matched evidence survives temporary binary cleanup. Unmatched events
+are not expired by age and do not use the old 256-entry Files inbox. No global
+or legacy deletion archive is consulted.
 
 Responses include the verified tenant/connection/org/host, historical event
 times and reasons only for the current owner's exact triples. They always state
@@ -1802,24 +1863,23 @@ and are not silently migrated. Saved-link removal remains an explicit,
 root/document-bound, exact-identity metadata edit; it never mutates Workfront.
 
 Rebuild/deploy the backend actions together (including consumers of the shared
-upload ledger such as the private upload worker and approval proxy), and rebuild/
+workflow store such as the private upload worker and approval proxy), and rebuild/
 reload the frontend. Older backend/client readers intentionally fail closed on
 new metadata fields/versions. No new secrets or environment changes are needed.
 Publisher testing should use new v2 receipts and only intended real deletions.
 No live mutation or deployment was performed by the assistant.
 
-Unattended processing, periodic physical retention cleanup, authoritative
-restoration/coverage detection, automatic proof-driven pruning and continuous
-health remain release work; historical evidence does not complete those gates.
+Authoritative restoration/coverage detection, automatic proof-driven pruning and
+continuous health remain release work; historical evidence does not complete those gates.
 
 ### Experimental tenant upload and trusted attachment foundation
 
 The internal `createTenantUploadService` reuses sealed streaming without the
 legacy global upload index. Each immutable environment/tenant/connection binding
-has its own private ledger and staging/sealed objects. Conditional commits reserve
-bytes and a retained submission intent together; provisional limits are 50 live
-allocations, 256 retained intents and 512 KiB metadata per connection. These
-Files bounds remain until a verified Database cutover. Execution admission uses
+has its own Database workflow records and Files staging/sealed objects. Conditional
+Database claims reserve bytes and a retained submission identity, with resumable
+reservation recovery; the live limit is 50 allocations, not 256 lifetime intents
+or a shared 512 KiB history ledger. Execution admission uses
 the configured per-individual/per-connection limits (new-build defaults: 3/6).
 
 Private workers reconstruct the active registered binding from their own
@@ -2113,12 +2173,12 @@ and its web assets out of that deployment. Verify MultitenantStage and `amer`
 before provisioning. Index setup is explicit; provisioning/deployment alone does
 not migrate a connection.
 
-#### Database reliability migration: per-connection rollout
+#### Database-only enrollment and authority
 
 New multi-tenant registrations are Database-first. After authenticated Workfront
 administrator/customer verification, `registerTenantConnection` reserves the
 immutable connection as `pending`, initializes empty Database authority and
-Files routing/inbox markers, then activates it. Missing Database credentials,
+an immutable Files routing marker, then activates it. Missing Database credentials,
 missing indexes, changed bindings or unconfirmed storage prevent activation:
 there is no new-tenant Files fallback. Resume registration with the same reserved
 connection after resolving the failure; do not delete its partial setup.
@@ -2126,24 +2186,24 @@ connection after resolving the failure; do not delete its partial setup.
 `actions/database/enrollment.js` uses one durable enrollment identity and
 conditional writes so competing/retried setup converges. Only never-active,
 empty pending connections use this path; no execution drain or history migration
-is necessary. Existing active Files connections stay on Files until explicitly
-migrated, and single-tenant behavior is unchanged.
+is necessary. Both deployment profiles now require Database tracking. Legacy
+Files-backed tenant tracking and its migration implementation have been removed,
+based on the operator's confirmation that all existing tenants are migrated.
 
 New connections still require the existing managed deletion subscription setup
-before submission. Provisioning reads a Database-fenced inbox without mutating
-the legacy inbox; webhook events are stored in Database. Registry, OAuth sessions,
+before submission. Webhook events are stored in Database. Archived subscription
+delivery observations may be read without mutating old inbox records. Registry, OAuth sessions,
 subscription configuration, routing markers and export binaries still use Files.
 Database-first registration reuses the deployed publisher credential and indexes;
 it neither provisions a separate Database per customer nor grants frontend
 Database access.
 
-Files remains the default for each connection until that exact connection
-completes the private migration protocol or new-connection initialization.
-After verified cutover, the actual public upload, approval, version/group and
+The actual public upload, approval, version/group and
 deletion-evidence routes, private upload worker and authenticated webhook use
-Database persistence. They reject an unavailable/incompatible Database rather
-than fall back to stale Files. SingleTenant and pre-cutover Files retain their
-original limits and behavior, including the old unmatched-inbox expiry.
+Database persistence. They reject missing/mismatched authority or an
+unavailable/incompatible Database rather than selecting Files. All existing
+completed routing markers and Database identities remain valid and unchanged.
+No upgrade step deletes historical stored records.
 
 Implemented source:
 
@@ -2152,7 +2212,7 @@ Implemented source:
   The build hook records only non-secret publisher identity, namespace, scopes
   client-ID digest and region in an ignored action-private configuration. It rejects partial
   S2S configuration and any configured Database region other than `amer`.
-  Without any S2S aliases the diagnostics stay unconfigured.
+  Missing S2S configuration fails the build in both profiles.
 - A private Node.js 22 read-only status action. It binds the credentials to the
   configured publisher organization/client/scopes and the executing Runtime
   namespace, passes explicit `amer`/namespace to the SDK, verifies the resulting
@@ -2176,26 +2236,28 @@ Implemented source:
   atomic-bulk assumptions. Lost acknowledgements cannot grant a new external
   write; unknown operations are terminal, and evidence is immutable.
   No API deletes or age-expires durable records.
-- The existing Files intent/group/operation/target count limits are **restored
-  and unchanged before cutover**. Removing them from its same bounded monolithic
-  record would not be a Database migration.
+- Historical Files intent/group/operation/target count ceilings do not apply to
+  Database histories. Live binary-byte, staging-allocation and execution quotas
+  remain enforced.
 
 `actions/database/routing.js` checks the immutable Files cutover pointer and the
-matching verified scoped Database authority. A fenced-but-incomplete migration
-rejects new admission; no environment flag or browser field fabricates cutover.
+matching verified scoped Database authority. Missing or incomplete markers reject
+admission; no environment flag or browser field fabricates authority. The persisted
+`migration`/`migrationId` field names are retained only for compatibility with
+completed installations, not as an executable migration facility.
 Public actions consume Runtime-injected S2S credentials; aliases are not public
 default inputs and caller overrides are rejected. Private maintenance/recovery
 actions use final inputs or Runtime injection. No S2S secret enters frontend JSON.
 
-##### Database-backed tenant workflow integration (offline-tested, not activated)
+##### Database-backed tenant workflow integration
 
 `actions/database/workflows.js` now supplies a real
 `createDatabaseTenantWorkflowStore(config, context, { client, files, fetch, registry })`
 entrypoint. It checks all required indexes, the exact verified connection and an
 existing scoped `controls/authority` record declaring Database authority with a
 migration identity. It does **not** create that authority record or provide a
-configuration flag to fabricate cutover. Production routing selects this adapter
-only after migration. A missing/incompatible authority record fails closed, never falls back
+configuration flag to fabricate authority. Production routing always selects this
+adapter after verifying the existing marker and Database control. A missing/incompatible authority record fails closed, never falls back
 between stores.
 
 `createDatabaseTenantWorkflowServices(config, context, dependencies)` constructs
@@ -2256,9 +2318,10 @@ and their retained version operations, 55 groups, competing writers, quota
 reservations, dispatch and provider acknowledgement loss, restart recovery,
 DOCV/recall, approval ownership and in-flight completion during suspension.
 Public-route tests additionally exercise 260 prepare/cleanup lifecycles, 55 group
-saves and real approval/evidence routing after cutover. Crash/migration/offboarding
-tests cover absent/lost metadata acknowledgements, final pointer races, expired
-Files inbox preservation, authenticated ingress, a 366-day outage, exact DOCV and
+saves and real approval/evidence routing under verified Database authority.
+Crash/authority/offboarding tests cover absent/lost metadata acknowledgements,
+immutable marker mismatches, archived delivery observations, authenticated ingress,
+a 366-day outage, exact DOCV and
 multi-version DOCU matching, late enrollment and bounded 50-event fanout.
 
 ##### Durable deletion processing
@@ -2331,7 +2394,8 @@ Release prerequisites, in order:
 2. Review and explicitly run index setup in an authorized isolated maintenance
    context. Index setup is a write and is not exposed by `database-status`.
    The private status action can inspect indexes after an operator-controlled
-   deployment, but successful status does **not** certify migration readiness.
+   deployment, but successful status does **not** certify an individual
+   connection's Database authority.
 3. Perform an isolated live SDK smoke test: validate index response shapes,
    unique owner/submission collisions, conditional-update return shapes,
    competing writers, lost acknowledgements and bounded cursors. Offline mocks
@@ -2364,39 +2428,22 @@ normalize these with the official BSON library before validating timestamps and
 record digests. Unsafe integers are rejected rather than rounded; ordinary JSON
 objects with similar field names remain unchanged. The probe checks zero/false/empty values and a real millisecond
 timestamp through reads, conditional claims and cursors.
-Migration steps default to 50 records. If supplying `limit`, use a JSON number
-from 1 through 100; the Runtime CLI's `--param limit 50` supplies a string, so
-omit that flag to use the default. Invalid limits are input errors, not evidence
-that the frozen snapshot changed.
 For read-only connection discovery, invoke `operation:"connection"` with the
 customer's exact `organizationId` and canonical `host`. It verifies the active
-registry binding and returns its IDs, migration marker and in-flight count
+registry binding and Database authority, and returns its IDs plus Database
+retained-intent, staging-allocation and in-flight counts
 without fencing or changing customer records. Do not fence during active uploads.
 
 1. `{ "operation": "schema" }` explicitly creates/verifies indexes. This is a
    Database write, never a deploy hook. Read-only `database-status` does not do it.
-2. Choose one UUID `migrationId` and the exact `organizationId`, `tenantId`,
-   `connectionId` from the existing registry. Keep all four unchanged on retries.
-   Invoke `operation:"begin"` with those fields. It conditionally fences the
-   legacy Files ledger and inbox; new requests/notifications must retry.
-3. Wait the full twelve-minute pre-migration Runtime execution window.
-   Invoke `operation:"step"` with those same fields and optional `limit` (1–100;
-   default 50), repeatedly until `state:"complete"`. `operation:"status"` with the
-   same identity is read-only. Do not restart using a different migration UUID.
-4. Each step validates the frozen snapshot/ETags, imports bounded independent
-   records idempotently and checkpoints progress. It preserves upload IDs,
-   scopes, version/group/target claims and physically present expired inbox
-   entries. Queued/uploading transfers become conservative unknown outcomes,
-   never automatic provider replays. Final count/digest/index/source verification
-   precedes authority activation and an ETag-conditional Files pointer commit.
-   Lost activation/pointer acknowledgements resume safely. A changed source or
-   conflicting import keeps the connection fenced for explicit reconciliation;
-   never delete imported data or manufacture an authority marker to bypass it.
-5. Confirm public route behavior and unattended sweep in the isolated connection
-   before repeating for another connection. Monitor private sweep aggregate
-   `pending`, `quarantined`, `failed` and recovery counts; verify Runtime rules.
+2. Verify the existing connection with `operation:"connection"` and inspect
+   Database status, subscription health and normal application behavior.
+3. Monitor private sweep aggregate `pending`, `quarantined`, `failed` and recovery
+   counts, and verify Runtime rules. Migration operations `begin`, `step` and
+   `status` are not supported. Never manufacture authority markers or delete
+   retained records to bypass a failed verification.
 
-After cutover, private maintenance accepts `operation:"backlog"` or
+Private maintenance accepts `operation:"backlog"` or
 `operation:"recoverWriters"` with the exact organization/tenant/connection (no
 migration ID). `operation:"retry"` additionally requires the retained quarantined
 `jobKey`; it requeues rather than erases the original accepted job. The private
@@ -2404,9 +2451,8 @@ migration ID). `operation:"retry"` additionally requires the retained quarantine
 connection and job key. All failures are sanitized; accepted records remain.
 
 Keep existing staging binaries, encrypted sessions and tenant/subscription
-registry in Files. Old inbox events already physically pruned before fencing
-cannot be reconstructed. Observe Workfront delivery/retry health during the
-planned fence; unacknowledged remote notifications are not a complete-coverage
+registry in Files. Historical archived inboxes are not an active tracking source.
+Observe Workfront delivery/retry health; unacknowledged remote notifications are not a complete-coverage
 claim. Entitlement/provisioning, live SDK compatibility, deployed injection and
 latency, rule operation and isolated cutover evidence are still operator gates,
 not completed or certified by offline tests.

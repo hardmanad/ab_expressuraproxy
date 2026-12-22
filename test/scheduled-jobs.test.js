@@ -24,7 +24,7 @@ async function actions (logger, fail = false) {
   const failure = () => { throw new Error('synthetic-private-token-and-signed-url') }
   const registry = fail ? { ...h.registry, read: failure } : h.registry
   return [
-    ['oauth-session-cleanup', sessions({ ownerNamespace: 'synthetic', serviceMode: 'singleTenant' }, {
+    ['oauth-session-cleanup', sessions({ ownerNamespace: 'synthetic', serviceMode: 'multiTenant' }, {
       logger, store: { cleanup: fail ? failure : async () => 0 }
     }), 'removed', 'SESSION_CLEANUP_FAILED'],
     ['workfront-upload-cleanup', uploads(undefined, {

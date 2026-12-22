@@ -45,11 +45,12 @@ async function integration () {
     findActiveConnection: id => registry.findActiveConnection(id),
     logger: { info () {}, debug () {}, error () {} } }
   async function cutover () {
+    const existing = await repository.read('controls', 'authority')
+    if (existing) return existing.value.migrationId
     const id = randomUUID()
-    await ledger.fenceMigration(id, Date.now() - 720001)
     await repository.insert('controls', 'authority', { authority: 'database', state: 'active',
       migrationId: id, verified: true, schemaVerified: 1, reservations: [], writers: [] })
-    await ledger.completeMigration(id)
+    await ledger.initializeAuthority({ id, fencedAt: Date.now(), phase: 'database' })
     return id
   }
   async function provision (connection = ctx, store = subscriptions) {

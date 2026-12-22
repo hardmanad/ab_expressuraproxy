@@ -8,14 +8,32 @@ const environment = {
   IMS_ORG_ID: '000000000000000000000001@AdobeOrg',
   OAUTH_WEB_CLIENT_ID: 'synthetic-web-client',
   OAUTH_SPA_CLIENT_ID: 'synthetic-spa-client',
-  WORKFRONT_OWNER_NAMESPACE: 'synthetic-runtime-namespace'
+  WORKFRONT_OWNER_NAMESPACE: 'synthetic-runtime-namespace',
+  ADOBE_S2S_CLIENT_ID: 'synthetic-database-client',
+  ADOBE_S2S_CLIENT_SECRET: 'synthetic-private-database-secret',
+  ADOBE_S2S_SCOPES: 'openid,AdobeID',
+  AIO_DB_REGION: 'amer'
 }
 
 test('build configuration requires explicit deployment identifiers instead of original-tenant fallbacks', () => {
   for (const key of Object.keys(environment)) {
     for (const value of [undefined, '']) {
-      assert.throws(() => prepareConfiguration({ ...environment, [key]: value }), { code: 'CONFIGURATION_ERROR' })
+      assert.throws(() => prepareConfiguration({ ...environment, [key]: value }), {
+        code: key.startsWith('ADOBE_S2S_') || key === 'AIO_DB_REGION' ? 'DATABASE_CONFIGURATION_INVALID' : 'CONFIGURATION_ERROR'
+      })
+
     }
+  }
+})
+
+test('both deployment profiles reject missing Database credentials instead of enabling Files tracking', () => {
+  for (const SERVICE_MODE of ['singleTenant', 'multiTenant']) {
+    assert.throws(() => prepareConfiguration({
+      ...environment, SERVICE_MODE, ADOBE_S2S_CLIENT_ID: '', ADOBE_S2S_CLIENT_SECRET: '', ADOBE_S2S_SCOPES: ''
+    }), { code: 'DATABASE_CONFIGURATION_INVALID' })
+    const prepared = prepareConfiguration({ ...environment, SERVICE_MODE })
+    assert.equal(prepared.database.authority, 'database')
+    assert.equal(prepared['workfront-proxy'].database.configured, true)
   }
 })
 
@@ -61,7 +79,8 @@ test('remembered organization setup receives the same bound workspace configurat
   assert.equal(setup.ownerNamespace, result['oauth-session'].ownerNamespace)
   assert.ok(setup.tenantIdentity.clientIds.includes(result['oauth-session'].clientId))
   assert.equal(setup.database, result.database)
-  assert.equal(prepareConfiguration(environment)['oauth-session'].tenantSetup, undefined)
+  assert.deepEqual(prepareConfiguration(environment)['oauth-session'].tenantSetup,
+    prepareConfiguration(environment)['workfront-proxy'])
 })
 
 test('publisher UI uses the selected namespace direct Runtime URL without rewriting unrelated actions or bundling credentials', () => {

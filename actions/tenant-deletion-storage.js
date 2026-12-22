@@ -60,7 +60,7 @@ function validRecord (value, environment, organizationId) {
     Array.isArray(value.blockers) && value.blockers.length <= BLOCKERS.length &&
     new Set(value.blockers).size === value.blockers.length && value.blockers.every(code => BLOCKERS.includes(code)) &&
     (value.lease === null || (only(value.lease, ['id', 'startedAt']) && UUID.test(value.lease.id ?? '') && time(value.lease.startedAt))) &&
-    validProgress(value.sessionErase) && [null, 'files', 'database'].includes(value.storage) &&
+    validProgress(value.sessionErase) && [null, 'database'].includes(value.storage) &&
     Number.isInteger(value.databaseKind) && value.databaseKind >= 0 && value.databaseKind <= 9 &&
     (value.remote === null || (only(value.remote, ['DOCU', 'DOCV']) && ['DOCU', 'DOCV'].every(type =>
       Array.isArray(value.remote[type]) && value.remote[type].length <= 64 &&

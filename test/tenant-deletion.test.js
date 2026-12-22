@@ -168,7 +168,7 @@ test('continuations checkpoint and release the lease when the batch time budget 
   assert.deepEqual((await h.advance(partial, { wait: false })).deletion.job.blockers, ['EXECUTIONS_DRAINING'])
 })
 
-test('Files removal spans all session owners, orphan binaries, history and inbox while preserving another connection and customer content', async () => {
+test('removal spans all session owners, orphan binaries and Database history while preserving another connection and customer content', async () => {
   const h = await deletionHarness()
   await h.provisionManaged()
   const otherPending = await h.registry.beginConnection({
@@ -180,30 +180,27 @@ test('Files removal spans all session owners, orphan binaries, history and inbox
   await sessions.put('b'.repeat(64), { ...session(h.ctx), owner: 'd'.repeat(64) })
   await sessions.put('c'.repeat(64), session(other))
   const otherStore = new TenantUploadStore(h.config, other, h.files, h.storageFetch)
-  await otherStore.edit(data => {
-    data.intents.push({
-      uploadId: randomUUID(), owner: 'e'.repeat(64), submissionId: randomUUID(),
-      metadataDigest: 'f'.repeat(64), phase: 'prepared', createdAt: Date.now()
-    })
-  })
-  const otherTracking = (await otherStore.read()).data
-  const retainedExport = otherStore.objectKey(otherTracking.intents[0].uploadId, 'sealed')
+  const otherRepository = new TenantMetadataRepository(h.client, h.config, other, h.registry)
+  const otherId = randomUUID()
+  const otherTracking = await otherRepository.insert('intents', otherId, {
+    uploadId: otherId, owner: 'e'.repeat(64), submissionId: randomUUID(),
+    metadataDigest: 'f'.repeat(64), phase: 'prepared', createdAt: Date.now()
+  }, { owner: 'e'.repeat(64) })
+  const retainedExport = otherStore.objectKey(otherId, 'sealed')
   const retainedBytes = { bytes: Buffer.from('other-connection-export'), etag: '"other-export"' }
   h.blobs.set(retainedExport, retainedBytes)
   const ownedExports = []
-  await h.ledger.edit(data => {
-    for (const owner of ['a'.repeat(64), 'b'.repeat(64)]) {
-      const uploadId = randomUUID()
-      data.intents.push({
+  for (const owner of ['a'.repeat(64), 'b'.repeat(64)]) {
+    const uploadId = randomUUID()
+    await h.repository.insert('intents', uploadId, {
         uploadId, owner, submissionId: randomUUID(), metadataDigest: 'f'.repeat(64), phase: 'prepared', createdAt: Date.now()
-      })
+    }, { owner })
       for (const kind of ['staging', 'sealed']) {
         const key = h.ledger.objectKey(uploadId, kind)
         ownedExports.push(key)
         h.blobs.set(key, { bytes: Buffer.from(`synthetic-${kind}-export`), etag: `"${owner[0]}-${kind}"` })
       }
-    }
-  })
+  }
   const orphan = h.ledger.objectKey(randomUUID(), 'staging')
   h.blobs.set(orphan, { bytes: Buffer.from('private-export'), etag: '"orphan"' })
   const unrelated = { id: 'unrelated', url: 'https://unrelated.example/callback' }
@@ -220,7 +217,7 @@ test('Files removal spans all session owners, orphan binaries, history and inbox
   assert.equal(await sessions.get('b'.repeat(64)), null)
   assert.ok(await sessions.get('c'.repeat(64)))
   assert.ok(await h.registry.findActiveConnection(other.organizationId))
-  assert.deepEqual((await otherStore.read()).data, otherTracking)
+  assert.deepEqual(await otherRepository.read('intents', otherId, { owner: 'e'.repeat(64) }), otherTracking.record)
   assert.deepEqual(h.blobs.get(retainedExport), retainedBytes)
   for (const key of ownedExports) assert.equal(h.blobs.has(key), false)
   assert.equal(h.metadata.has(h.ledger.prefix + 'control.json'), false)
@@ -313,11 +310,8 @@ test('writer permits, unknown work and capabilities retain the registry and cust
   let data = await h.advance()
   assert.deepEqual(data.deletion.job.blockers, ['SESSION_WRITERS_PENDING'])
   await h.registry.releaseSessionWrite(h.ctx, permit)
-  const ledger = new TenantUploadStore(h.config, h.ctx, h.files, h.storageFetch)
-  await ledger.edit(value => {
-    value.intents.push({ uploadId: randomUUID(), owner: 'd'.repeat(64), submissionId: randomUUID(),
-      metadataDigest: 'f'.repeat(64), phase: 'uploadUnknown', createdAt: Date.now() })
-  })
+  await h.repository.insert('intents', randomUUID(), { uploadId: randomUUID(), owner: 'd'.repeat(64), submissionId: randomUUID(),
+    metadataDigest: 'f'.repeat(64), phase: 'uploadUnknown', createdAt: Date.now() }, { owner: 'd'.repeat(64), checkpoint: true })
   for (let count = 0; count < 6; count++) data = await h.advance()
   assert.deepEqual(data.deletion.job.blockers, ['WORK_PENDING'])
   assert.equal(phase(data), 'draining_work')
@@ -340,8 +334,9 @@ test('post-drain erasure fencing prevents stale Files/Database/session checkpoin
   assert.equal((await h.context()).deletion.job.retryAllowed, false)
   h.time++
   assert.equal((await h.context()).deletion.job.retryAllowed, true)
-  const ledger = new TenantUploadStore(h.config, h.ctx, h.files, h.storageFetch)
-  await assert.rejects(ledger.edit(() => {}), { code: 'TENANT_CONNECTION_SUSPENDED' })
+  await assert.rejects(h.repository.insert('intents', randomUUID(), {
+    uploadId: randomUUID(), owner: h.ctx.owner, submissionId: randomUUID(), phase: 'prepared'
+  }, { owner: h.ctx.owner }), { code: 'TENANT_CONNECTION_SUSPENDED' })
   await assert.rejects(h.registry.assertCheckpointConnection(h.ctx), { code: 'TENANT_CONNECTION_SUSPENDED' })
   await assert.rejects(sessions.put('c'.repeat(64), { ...session(h.ctx), state: 'revoked', iv: undefined, tag: undefined, ciphertext: undefined }),
     { code: 'SESSION_STORAGE_UNAVAILABLE' })
@@ -371,7 +366,7 @@ test('Database erasure is all-owner and exact scope across every collection, wit
   await h.disable()
   await h.start()
   await until(h, 'removing_database')
-  assert.equal((await h.ledger.read()).data.migration.phase, 'database')
+  assert.equal((await h.ledger.readAuthority()).marker.phase, 'database')
   assert.ok(await h.repository.read('controls', 'authority'))
   assert.equal((await h.finish()).removed, true)
   for (const name of Object.values(COLLECTIONS)) {
@@ -629,37 +624,6 @@ test('more than 1000 session records and truncated orphan-object listings are co
   assert.ok(![...h.metadata.keys()].some(key => key.startsWith(sessions.prefix)))
 })
 
-test('unknown ledger and inbox write acknowledgements leave nonexpiring metadata permits and prevent final erasure', async () => {
-  for (const kind of ['ledger', 'inbox']) {
-    const h = await deletionHarness()
-    await h.provisionManaged()
-    let failed = false
-    h.storageHooks.after = (key, options) => {
-      if (!failed && options.method === 'PUT' && (kind === 'ledger' ? key === h.ledger.prefix + 'control.json' : key.includes('/inbox/'))) {
-        failed = true
-        throw new TypeError('synthetic unknown metadata acknowledgement')
-      }
-    }
-    if (kind === 'ledger') {
-      const ledger = new TenantUploadStore(h.config, h.ctx, h.files, h.storageFetch)
-      await assert.rejects(ledger.edit(() => {}))
-    } else {
-      const { TenantSubscriptionStore } = require('../actions/tenant-subscriptions')
-      const store = new TenantSubscriptionStore(h.config, h.files, h.storageFetch)
-      const route = store.route(h.ctx)
-      const inbox = await store.inbox(route)
-      await assert.rejects(store.putInbox(route, inbox.data, inbox.etag, h.ctx))
-    }
-    await h.disable()
-    await h.start()
-    h.time += 365 * 86400000
-    const blocked = await h.advance()
-    assert.deepEqual(blocked.deletion.job.blockers, ['METADATA_WRITERS_PENDING'])
-    assert.ok((await h.registry.organization(h.ctx.organizationId)).data.metadataWriters.length)
-    assert.ok(await h.registry.customer(h.ctx.customerId))
-  }
-})
-
 test('outstanding write capabilities and Database outages keep fences, routing markers and claims intact', async () => {
   const h = await deletionHarness()
   await h.cutover()
@@ -682,7 +646,7 @@ test('outstanding write capabilities and Database outages keep fences, routing m
   await assert.rejects(unavailable.continueDeletion(h.binding, {
     tenantId: data.tenantId, connectionId: data.connectionId, jobId: data.deletion.job.jobId, revision: data.revision
   }, 'private-cleanup-session'), { code: 'DATABASE_UNAVAILABLE' })
-  assert.equal((await h.ledger.read()).data.migration.phase, 'database')
+  assert.equal((await h.ledger.readAuthority()).marker.phase, 'database')
   assert.ok(await h.registry.customer(h.ctx.customerId))
 })
 
@@ -826,13 +790,11 @@ test('fresh public administrator registration after Files or Database removal en
     assert.notEqual(replacement.tenantId, h.ctx.tenantId)
     assert.notEqual(replacement.connectionId, h.ctx.connectionId)
     const ledger = new TenantUploadStore(h.config, replacement, h.files, h.storageFetch)
-    const tracking = (await ledger.read()).data
-    assert.deepEqual(tracking.uploads, [])
-    assert.deepEqual(tracking.intents, [])
-    assert.equal(tracking.migration.phase, 'database')
+    const tracking = (await ledger.readAuthority()).marker
+    assert.equal(tracking.phase, 'database')
     const repository = new TenantMetadataRepository(h.client, h.config, replacement, h.registry)
     const authority = await repository.read('controls', 'authority')
-    assert.equal(authority.value.migrationId, tracking.migration.id)
+    assert.equal(authority.value.migrationId, tracking.id)
     assert.equal(authority.value.verified, true)
     assert.deepEqual(await h.context(), { disabled: false })
     await assert.rejects(h.advance(started), { code: 'OFFBOARDING_SELECTION_CHANGED' })

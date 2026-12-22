@@ -9,7 +9,6 @@ const { preparePublisherConfiguration } = require('../actions/publisher-admin/co
 const { prepareDatabaseConfiguration } = require('../actions/database/configuration')
 
 function prepareConfiguration (environment) {
-  const database = prepareDatabaseConfiguration(environment)
   const config = {
     serviceMode: environment.SERVICE_MODE === undefined ? 'singleTenant' : environment.SERVICE_MODE,
     ownerNamespace: environment.WORKFRONT_OWNER_NAMESPACE,
@@ -18,6 +17,7 @@ function prepareConfiguration (environment) {
       .split(',').map(value => value.trim()).filter(Boolean),
     timeout: Number(environment.UPSTREAM_TIMEOUT_MS ?? '8000')
   }
+  config.runtimeNamespace = environment.AIO_runtime_namespace ?? config.ownerNamespace
 
   validateConfig(config)
   const workfrontConfig = {
@@ -45,6 +45,7 @@ function prepareConfiguration (environment) {
     }
   }
   validateWorkfrontConfig(workfrontConfig)
+  const database = prepareDatabaseConfiguration(environment)
   const deletionTracking = require('../actions/workfront-deletions/validation').enabled(workfrontConfig)
   const deletionToken = environment.WORKFRONT_DELETE_WEBHOOK_TOKEN ?? ''
   if ((deletionTracking && !/^[a-f0-9]{64}$/i.test(deletionToken)) || (!deletionTracking && deletionToken)) {
@@ -67,8 +68,10 @@ function prepareConfiguration (environment) {
     clientId: environment.OAUTH_WEB_CLIENT_ID
   }
   validateSessionConfig(sessionConfig)
-  if (config.serviceMode === 'multiTenant') {
+  if (require('../actions/service-profile').sharedEngine(config)) {
     config.database = workfrontConfig.database = database
+    workfrontConfig.runtimeNamespace = config.runtimeNamespace
+    config.imsOrg = workfrontConfig.imsOrg
     const tenantIdentity = { clientIds: [oauthConfig.clientId, sessionConfig.clientId] }
     config.tenantIdentity = tenantIdentity
     workfrontConfig.tenantIdentity = tenantIdentity
@@ -83,6 +86,13 @@ function prepareConfiguration (environment) {
     config.upload = workfrontConfig.upload
     config.version = workfrontConfig.version
     sessionConfig.tenantSetup = workfrontConfig
+    sessionConfig.database = database
+    sessionConfig.runtimeNamespace = config.runtimeNamespace
+    if (config.serviceMode === 'singleTenant') {
+      if (['PUBLISHER_ADMIN_IMS_ORG_ID', 'PUBLISHER_ADMIN_ENVIRONMENT', 'PUBLISHER_ADMIN_ALLOWED_ORIGINS', 'PUBLISHER_ADMIN_USERS']
+        .some(key => environment[key])) throw new Error('Publisher administration is not supported for fixed installations.')
+      require('../actions/service-profile').validateFixedConfiguration(workfrontConfig)
+    }
   }
   return {
     'approval-proxy': config,

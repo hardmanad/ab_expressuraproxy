@@ -10,6 +10,8 @@ const { createAction } = require('../actions/workfront-proxy')
 const { listCustomers, customerQuery } = require('../actions/publisher-admin/customers')
 const { createTenantDeletionService } = require('../actions/tenant-deletion')
 const { DeletionStore, receiptBinding, EXECUTION_DRAIN_MS } = require('../actions/tenant-deletion-storage')
+const { databaseHarness, initializeAuthority } = require('./helpers/database-workflows')
+const { TenantMetadataRepository } = require('../actions/database/repository')
 
 const ORG_A = '000000000000000000000001@AdobeOrg'
 const ORG_B = '000000000000000000000002@AdobeOrg'
@@ -21,11 +23,12 @@ const config = {
 const input = (organizationId = ORG_A, customerId = 'a'.repeat(32)) =>
   ({ organizationId, customerId, host: 'example.my.workfront.adobe.com' })
 
-function storage () {
+function storage ({ databaseReady = false } = {}) {
   const records = new Map()
   const calls = []
   let revision = 0
   const hooks = {}
+  const database = databaseHarness()
   const files = {
     list: async () => assert.fail('Point registry operations must not use a listing/global index'),
     generatePresignURL: async (key, options) => {
@@ -56,7 +59,14 @@ function storage () {
     if (hooks.afterPut) await hooks.afterPut(key, options)
     return new Response(null, { status: 201, headers: { etag: value.etag } })
   }
-  return { records, calls, files, fetch, hooks, registry: new TenantRegistry(config, files, fetch) }
+  const registry = new TenantRegistry(config, files, fetch)
+  const activate = registry.activateConnection.bind(registry)
+  registry.activateConnection = async (...args) => {
+    const connection = await activate(...args)
+    if (databaseReady) await initializeAuthority(database.client, config, connection, registry, files, fetch)
+    return connection
+  }
+  return { records, calls, files, fetch, hooks, registry, database, databaseSession: work => work(database.client) }
 }
 
 function syntheticSession (connection) {
@@ -73,7 +83,9 @@ function sessionListing (h) {
 }
 
 function lifecycle (h) {
-  return createOffboardingService(config, { registry: h.registry, registryFiles: h.files, registryFetch: h.fetch })
+  return createOffboardingService(config, {
+    registry: h.registry, registryFiles: h.files, registryFetch: h.fetch, databaseSession: h.databaseSession
+  })
 }
 
 const sessionJobTarget = job => ({
@@ -81,7 +93,7 @@ const sessionJobTarget = job => ({
 })
 
 test('session write permits survive suspension and prevent scanning until a late acknowledged write has finished', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const pending = await h.registry.beginConnection(input())
   const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const sessions = new TenantSessionStore(config, h.files, h.fetch)
@@ -116,7 +128,7 @@ test('session write permits survive suspension and prevent scanning until a late
 })
 
 test('uncertain session writes retain nonexpiring permits and a bounded writer capacity rather than falsely draining', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const pending = await h.registry.beginConnection(input())
   const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const sessions = new TenantSessionStore(config, h.files, h.fetch)
@@ -147,7 +159,7 @@ test('uncertain session writes retain nonexpiring permits and a bounded writer c
 })
 
 test('resumable session traversal covers over 1000 records and revokes only the immutable selected connection', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const first = await h.registry.beginConnection(input())
   const connection = await h.registry.activateConnection(ORG_A, first.connectionId)
   const other = await h.registry.beginConnection(input(ORG_B, 'b'.repeat(32)))
@@ -201,7 +213,7 @@ test('resumable session traversal covers over 1000 records and revokes only the 
 })
 
 test('session traversal rejects corrupt listings and recovers revoked records after uncertain progress commits without double counting', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const pending = await h.registry.beginConnection(input())
   const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const sessions = new SessionStore(h.files, h.fetch, `oauth-session/v2/${h.registry.environment}/`)
@@ -485,12 +497,14 @@ test('paged listing exhausts more than 1000 pre-existing canonical connections a
 })
 
 test('publisher listing reads current background deletion phases, deadlines and overdue state without exposing authority or mutating records', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   let now = Date.now()
   const pending = await h.registry.beginConnection(input())
   const active = await h.registry.activateConnection(ORG_A, pending.connectionId)
   await h.registry.suspendConnection(ORG_A, active.connectionId)
-  const service = createTenantDeletionService(config, h.registry, { files: h.files, registryFetch: h.fetch, now: () => now })
+  const service = createTenantDeletionService(config, h.registry, {
+    files: h.files, registryFetch: h.fetch, databaseSession: h.databaseSession, now: () => now
+  })
   const context = await service.context(active, true)
   let accepted = await service.start(active, {
     tenantId: active.tenantId, connectionId: active.connectionId, confirmedHost: active.host, consent: true,
@@ -834,7 +848,7 @@ test('publisher enabling restores the same retained connection without touching 
 })
 
 test('enabling rejects incomplete bindings, stale selections and deletion jobs and cannot win a concurrent offboarding start', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const pending = await h.registry.beginConnection(input())
   const service = lifecycle(h)
   await assert.rejects(service.enable(await disableTarget(h.registry, pending)), { code: 'CUSTOMER_ENABLE_BLOCKED' })
@@ -911,14 +925,14 @@ test('lost disable acknowledgement is reported explicitly and refresh confirms t
 })
 
 test('offboarding atomically persists one immutable job and admission fence, retaining claims, unselected customers and discoverability', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const reserved = await h.registry.beginConnection(input())
   const active = await h.registry.activateConnection(ORG_A, reserved.connectionId)
   const other = await h.registry.beginConnection(input(ORG_B, 'b'.repeat(32)))
   await h.registry.activateConnection(ORG_B, other.connectionId)
   const before = new Map(h.records)
   const target = await offboardingTarget(h.registry, active)
-  const service = createOffboardingService(config, { registry: h.registry })
+  const service = lifecycle(h)
   const result = await service.start(target)
   assert.equal(result.phase, 'draining_work')
   assert.equal(result.status, 'blocked')
@@ -940,7 +954,9 @@ test('offboarding atomically persists one immutable job and admission fence, ret
   assert.notEqual(row.revision, target.revision)
   assert.ok(!JSON.stringify(page).includes('requestKeyHash'))
   assert.ok(!JSON.stringify(page).includes(target.idempotencyKey))
-  const restarted = createOffboardingService(config, { registry: new TenantRegistry(config, h.files, h.fetch) })
+  const restarted = createOffboardingService(config, {
+    registry: new TenantRegistry(config, h.files, h.fetch), databaseSession: h.databaseSession
+  })
   const statusTarget = { imsOrgId: ORG_A, tenantId: active.tenantId, connectionId: active.connectionId, jobId: result.jobId }
   assert.deepEqual(await restarted.get(statusTarget), result)
   const writes = h.calls.filter(call => call.method === 'PUT').length
@@ -949,24 +965,25 @@ test('offboarding atomically persists one immutable job and admission fence, ret
 })
 
 test('drain checkpoints recover interrupted fences and lost assessment acknowledgements while rejecting stale retries', async () => {
-  const h = storage()
-  const connection = await h.registry.beginConnection(input())
+  const h = storage({ databaseReady: true })
+  const pending = await h.registry.beginConnection(input())
+  const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const lifecycle = () => createOffboardingService(config, {
-    registry: h.registry, registryFiles: h.files, registryFetch: h.fetch
+    registry: h.registry, registryFiles: h.files, registryFetch: h.fetch, databaseSession: h.databaseSession
   })
   const job = await lifecycle().start(await offboardingTarget(h.registry, connection))
   const target = { imsOrgId: ORG_A, tenantId: connection.tenantId, connectionId: connection.connectionId, jobId: job.jobId }
   let interrupted = false
-  h.hooks.afterPut = async key => {
-    if (!interrupted && key.includes('/inbox/')) {
+  h.hooks.afterPut = async (key, options) => {
+    if (!interrupted && key === h.registry.organizationKey(ORG_A) && JSON.parse(options.body).offboarding?.assessment) {
       interrupted = true
       throw new TypeError('Lost inbox fence acknowledgement')
     }
   }
   await assert.rejects(lifecycle().reconcile({ ...target, revision: job.revision }), { code: 'TENANT_REGISTRY_UNAVAILABLE' })
-  assert.equal((await lifecycle().get(target)).drain, undefined)
-  const uploads = new TenantUploadStore(config, connection, h.files, h.fetch)
-  const fence = (await uploads.read()).data.offboarding
+  assert.ok((await lifecycle().get(target)).drain)
+  const repository = new TenantMetadataRepository(h.database.client, config, connection, h.registry)
+  const fence = (await repository.read('controls', 'authority')).value.state
   const observed = await lifecycle().reconcile({ ...target, revision: (await lifecycle().get(target)).revision })
   assert.equal(observed.drain.readyForRemoval, false)
   assert.ok(observed.drain.blockers.includes('SESSION_DRAIN_UNVERIFIED'))
@@ -979,7 +996,7 @@ test('drain checkpoints recover interrupted fences and lost assessment acknowled
   await assert.rejects(lifecycle().reconcile({ ...target, revision: observed.revision }), { code: 'TENANT_REGISTRY_UNAVAILABLE' })
   const recovered = await lifecycle().get(target)
   assert.ok(recovered.drain)
-  assert.deepEqual((await uploads.read()).data.offboarding, fence)
+  assert.equal((await repository.read('controls', 'authority')).value.state, fence)
   const writes = h.calls.filter(call => call.method === 'PUT').length
   await assert.rejects(lifecycle().reconcile({ ...target, revision: job.revision }), { code: 'OFFBOARDING_SELECTION_CHANGED' })
   assert.equal(h.calls.filter(call => call.method === 'PUT').length, writes)
@@ -995,10 +1012,11 @@ test('drain checkpoints recover interrupted fences and lost assessment acknowled
 })
 
 test('corrupt local state fails drain assessment explicitly without deleting records or recording an empty success', async () => {
-  const h = storage()
-  const connection = await h.registry.beginConnection(input())
+  const h = storage({ databaseReady: true })
+  const pending = await h.registry.beginConnection(input())
+  const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const lifecycle = createOffboardingService(config, {
-    registry: h.registry, registryFiles: h.files, registryFetch: h.fetch
+    registry: h.registry, registryFiles: h.files, registryFetch: h.fetch, databaseSession: h.databaseSession
   })
   const job = await lifecycle.start(await offboardingTarget(h.registry, connection))
   const target = { imsOrgId: ORG_A, tenantId: connection.tenantId, connectionId: connection.connectionId,
@@ -1015,9 +1033,9 @@ test('corrupt local state fails drain assessment explicitly without deleting rec
 })
 
 test('offboarding rejects stale selection, foreign binding and conflicting request-key reuse without retargeting a connection', async () => {
-  const h = storage()
+  const h = storage({ databaseReady: true })
   const pending = await h.registry.beginConnection(input())
-  const service = createOffboardingService(config, { registry: h.registry })
+  const service = lifecycle(h)
   const selected = await offboardingTarget(h.registry, pending)
   const active = await h.registry.activateConnection(ORG_A, pending.connectionId)
   await assert.rejects(service.start(selected), { code: 'OFFBOARDING_SELECTION_CHANGED' })
@@ -1051,15 +1069,19 @@ test('offboarding rejects stale selection, foreign binding and conflicting reque
 })
 
 test('competing offboarding starts share one job and uncertain commits recover without another fence or losing the job', async () => {
-  const h = storage()
-  const connection = await h.registry.beginConnection(input())
+  const h = storage({ databaseReady: true })
+  const pending = await h.registry.beginConnection(input())
+  const connection = await h.registry.activateConnection(ORG_A, pending.connectionId)
   const target = await offboardingTarget(h.registry, connection)
-  const first = createOffboardingService(config, { registry: h.registry })
-  const second = createOffboardingService(config, { registry: new TenantRegistry(config, h.files, h.fetch) })
+  const first = lifecycle(h)
+  const second = createOffboardingService(config, {
+    registry: new TenantRegistry(config, h.files, h.fetch), databaseSession: h.databaseSession
+  })
   const results = await Promise.all([first.start(target), second.start({ ...target, idempotencyKey: randomUUID() })])
   assert.equal(results[0].jobId, results[1].jobId)
-  assert.equal(h.records.size, 1)
-  const other = await h.registry.beginConnection(input(ORG_B, 'b'.repeat(32)))
+  assert.equal(h.records.size, 3)
+  const otherPending = await h.registry.beginConnection(input(ORG_B, 'b'.repeat(32)))
+  const other = await h.registry.activateConnection(ORG_B, otherPending.connectionId)
   const otherTarget = await offboardingTarget(h.registry, other)
   h.hooks.afterPut = async (key, options) => {
     if (JSON.parse(options.body).offboarding) throw new TypeError('Lost commit acknowledgement')

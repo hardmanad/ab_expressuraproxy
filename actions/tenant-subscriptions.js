@@ -2,7 +2,6 @@ const { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv } 
 const { ProxyError } = require('./approval-proxy/validation')
 const { readBody } = require('./approval-proxy/transport')
 const { TenantRegistry, connectionIsValid, validOffboardingFence } = require('./tenant-registry')
-const { validMigration } = require('./database/markers')
 const { UUID } = require('./workfront-proxy/storage')
 
 const TYPES = ['DOCU', 'DOCV']
@@ -131,7 +130,7 @@ class TenantSubscriptionStore extends TenantRegistry {
     const response = await this.request(this.inboxKey(route), 'r', { headers: { 'Cache-Control': 'no-cache' } })
     if (response.status === 404) {
       await response.body?.cancel()
-      return { data: { version: 1, events: [], delivery: { DOCU: null, DOCV: null } }, etag: null }
+      return { data: { version: 1, delivery: { DOCU: null, DOCV: null } }, etag: null }
     }
     if (response.status !== 200) {
       await response.body?.cancel()
@@ -145,119 +144,14 @@ class TenantSubscriptionStore extends TenantRegistry {
       throw invalid()
     }
     const etag = response.headers.get('etag')
-    if (!etag || !object(data) || Object.keys(data).some(key => !['version', 'events', 'delivery', 'offboarding', 'migration'].includes(key)) ||
-        (data.migration !== undefined && !validMigration(data.migration)) ||
-        (data.offboarding !== undefined && !validOffboardingFence(data.offboarding)) ||
-        data.version !== 1 || !Array.isArray(data.events) || data.events.length > 256 ||
+    if (!etag || !object(data) || data.version !== 1 ||
         !object(data.delivery) || Object.keys(data.delivery).length !== 2 || TYPES.some(type => {
           const observed = data.delivery[type]
           return !timestamp(observed) && !(object(observed) && Object.keys(observed).length === 2 &&
             timestamp(observed.firstObservedAt) && timestamp(observed.lastObservedAt) &&
             observed.firstObservedAt !== null && (observed.lastObservedAt === null || observed.lastObservedAt >= observed.firstObservedAt))
-        }) ||
-        data.events.some(event => !object(event) ||
-          Object.keys(event).some(key => !['type', 'digest', 'seconds', 'nano', 'expiresAt'].includes(key)) ||
-          !TYPES.includes(event.type) ||
-          typeof event.digest !== 'string' || !DIGEST.test(event.digest) ||
-          !Number.isSafeInteger(event.seconds) || event.seconds < 1 ||
-          !Number.isInteger(event.nano) || event.nano < 0 || event.nano > 999999999 ||
-          !Number.isSafeInteger(event.expiresAt) || event.expiresAt <= 0) ||
-        new Set(data.events.map(event => `${event.type}/${event.digest}`)).size !== data.events.length) throw invalid()
-    return { data, etag }
-  }
-
-  async putInbox (route, data, etag, connection) {
-    const body = JSON.stringify(data)
-    if (Buffer.byteLength(body) > 128 * 1024) throw invalid()
-    connection ??= (await this.get(route))?.data.connection
-    if (!connection || this.route(connection) !== route) throw invalid()
-    const permit = await this.claimMetadataWrite(connection)
-    let response
-    response = await this.request(this.inboxKey(route), 'w', {
-      method: 'PUT', headers: {
-        'Content-Type': 'application/json', 'x-ms-blob-type': 'BlockBlob',
-        ...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
-      }, body
-    })
-    await response.body?.cancel()
-    if (![201, 409, 412].includes(response.status)) {
-      throw new ProxyError(503, 'TENANT_EVENT_INBOX_UNAVAILABLE', 'The event batch was not confirmed durable. Workfront should retry.')
-    }
-    await this.releaseMetadataWrite(connection, permit)
-    return response.status === 201
-  }
-
-  async fenceInbox (connection, jobId, fencedAt) {
-    const fence = { jobId, fencedAt }
-    if (!validOffboardingFence(fence)) throw invalid()
-    await this.assertOffboardingConnection(connection, jobId)
-    const route = this.route(connection)
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = await this.inbox(route)
-      if (current.data.offboarding) {
-        if (current.data.offboarding.jobId !== jobId) throw invalid()
-        return
-      }
-      if (await this.putInbox(route, { ...current.data, offboarding: fence }, current.etag, connection)) return
-    }
-    throw new ProxyError(503, 'TENANT_EVENT_INBOX_BUSY', 'The tenant event inbox changed concurrently. Explicitly reassess this job.')
-  }
-
-  async recordEvents (route, type, events, now = Date.now(), consumed = []) {
-    if (type !== null && !TYPES.includes(type)) throw invalid()
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = await this.inbox(route)
-      if (current.data.migration) {
-        throw new ProxyError(503, 'TENANT_STORAGE_MIGRATING', 'The Files inbox is frozen for Database migration. Workfront should retry.')
-      }
-      if (type !== null && current.data.offboarding) {
-        throw new ProxyError(403, 'TENANT_CONNECTION_SUSPENDED', 'The event inbox is fenced for offboarding. New notifications are not admitted.')
-      }
-      const retained = new Map(current.data.events.filter(event => event.expiresAt > now &&
-        !consumed.some(item => item.type === event.type && item.digest === event.digest &&
-          item.seconds === event.seconds && item.nano === event.nano))
-        .map(event => [`${event.type}/${event.digest}`, event]))
-      for (const event of events) {
-        if (event.type !== type) throw invalid()
-        const digest = hash(event.id)
-        const key = `${type}/${digest}`
-        const previous = retained.get(key)
-        if (!previous || previous.seconds < event.seconds || (previous.seconds === event.seconds && previous.nano < event.nano)) {
-          retained.set(key, { type, digest, seconds: event.seconds, nano: event.nano, expiresAt: now + 86400000 })
-        }
-
-      }
-      if (retained.size > 256) {
-        throw new ProxyError(503, 'TENANT_EVENT_INBOX_FULL', 'The bounded tenant event inbox is full. Workfront should retry; no complete-coverage claim is available.')
-      }
-      const data = { ...current.data, events: [...retained.values()], delivery: { ...current.data.delivery } }
-      if (type !== null && events.length) {
-        const previous = observation(data.delivery[type])
-        data.delivery[type] = {
-          firstObservedAt: previous.firstObservedAt === null ? now : Math.min(now, previous.firstObservedAt),
-          lastObservedAt: Math.max(now, previous.lastObservedAt ?? now)
-        }
-      }
-      if (JSON.stringify(data) === JSON.stringify(current.data)) return data
-      if (type !== null) {
-        const registration = await this.get(route)
-        if (!registration) throw invalid()
-        await this.assertActiveConnection(registration.data.connection)
-      }
-      if (await this.putInbox(route, data, current.etag)) return data
-    }
-    throw new ProxyError(503, 'TENANT_EVENT_INBOX_BUSY', 'The tenant event inbox changed concurrently. Workfront should retry.')
-  }
-
-  async fenceMigration (route, migration, connection) {
-    if (!validMigration(migration)) throw invalid()
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const current = await this.inbox(route)
-      if (current.data.offboarding || (current.data.migration && current.data.migration.id !== migration.id)) throw invalid()
-      if (current.data.migration?.phase === 'database') return
-      if (await this.putInbox(route, { ...current.data, migration }, current.etag, connection)) return
-    }
-    throw new ProxyError(503, 'TENANT_EVENT_INBOX_BUSY', 'Migration inbox fencing changed concurrently.')
+        })) throw invalid()
+    return { data: { version: 1, delivery: data.delivery }, etag }
   }
 }
 
@@ -539,7 +433,7 @@ function healthSnapshot (config, connection, record, delivery = {}, now = Date.n
         item.phase === 'registered' && (health.condition ?? health.status) === 'healthy' &&
         health.lastHealthyAt === item.checkedAt && health.lastHealthyAt > 0 && health.lastHealthyAt <= now &&
         item.checkedAt > 0 && item.checkedAt <= now
-    }) && config.serviceMode === 'multiTenant' && config.tenantSubmissions === 'experimental-registration-v1',
+    }) && require('./service-profile').sharedEngine(config) && config.tenantSubmissions === 'experimental-registration-v1',
     possibleGapSince, subscriptions
   }
 }
@@ -551,8 +445,9 @@ function healthNeedsAttention (health) {
 
 async function subscriptionHealth (config, connection, dependencies = {}) {
   const store = dependencies.subscriptionStore ?? new TenantSubscriptionStore(config,
-    dependencies.subscriptionFiles ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } }),
-    dependencies.subscriptionFetch)
+    dependencies.subscriptionFiles ?? dependencies.files ?? dependencies.registryFiles ??
+      await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } }),
+    dependencies.subscriptionFetch ?? dependencies.storageFetch ?? dependencies.registryFetch)
   const route = store.route(connection)
   const saved = await store.get(route)
   const inbox = await store.inbox(route)
@@ -789,8 +684,7 @@ async function runProvisionSubscriptions (config, connection, sessionId, depende
   }
   if (failure) throw failure
   if (mode !== 'provision') return subscriptionHealth(config, connection, { subscriptionStore: store })
-  const snapshot = await store.inbox(route)
-  const inbox = snapshot.data.migration ? snapshot.data : await store.recordEvents(route, null, [])
+  const { data: inbox } = await store.inbox(route)
   const subscriptions = TYPES.map(type => {
     const observed = observation(inbox.delivery[type])
     return {
@@ -801,7 +695,7 @@ async function runProvisionSubscriptions (config, connection, sessionId, depende
     }
   })
   return {
-    serviceMode: 'multiTenant', workfrontHost: connection.host, imsOrgId: connection.organizationId,
+    serviceMode: config.serviceMode, workfrontHost: connection.host, imsOrgId: connection.organizationId,
     registrationStatus: 'registered', subscriptions, submissionAllowed: false
   }
 }

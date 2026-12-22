@@ -30,7 +30,7 @@ Also: [Updating and switching workspaces](#updating-and-switching-workspaces),
 | `expressuraproxy` Runtime package | OAuth, Workfront REST/approvals, private upload workers, deletion processing and Database maintenance | Yes: `application` |
 | `publisher-admin/api` and Experience Shell UI | Publisher-controlled customer listing and access/offboarding controls | Yes: `dx/excshell/1` |
 | Adobe Express add-on | User-facing sign-in, export and submission flow | **No: separate frontend repository** |
-| Workspace Database | Multi-tenant workflow metadata and durable events/evidence | Explicit provisioning and schema setup below |
+| Workspace Database | Connection-scoped workflow metadata and durable events/evidence in both profiles | Explicit provisioning and schema setup below |
 | App Builder Files | Encrypted sessions, registry, subscription configuration, routing markers and staged binaries | Accessed by Runtime through Adobe's Files SDK |
 
 You do not need to deploy MongoDB, create an Azure/S3 storage account, configure
@@ -45,7 +45,7 @@ supportability is not the same as Adobe's public Unified Approvals gateway.
 
 | Mode | Use it for | Database requirement |
 | --- | --- | --- |
-| `singleTenant` (default) | One configured Adobe organization and Workfront host; existing integration behavior | Not used by this workflow; skip steps 5 and 7 |
+| `singleTenant` (self-hosted, fresh only) | One immutable configured Adobe organization and Workfront host; administrator initialization | Required; complete steps 5 and 7 before administrator setup |
 | `multiTenant` (experimental) | Publisher-hosted, individually verified customer connections | Required for **new** customer registration; complete steps 5 and 7 before onboarding |
 
 Set `SERVICE_MODE` explicitly in step 4. A workspace named `MultitenantStage`
@@ -53,6 +53,19 @@ does not enable multi-tenant mode. Multi-tenant registration, subscriptions,
 submissions and offboarding have implementation and live-release gates:
 read the [multi-tenant status](docs/REFERENCE.md#multi-tenant-implementation-status)
 before a pilot. Do not interpret a successful deployment as production approval.
+
+Both profiles use the same optimized individual-OAuth upload/version/approval,
+Database tracking and managed deletion engine. Internal `tenant*` names mean an
+immutable storage binding, not that self-hosted deployments accept other organizations.
+Both modes require verified Database workflow authority. Legacy Files-backed
+tenant tracking and its migration commands have been removed; all existing
+tenants must already be migrated before upgrading. Existing completed authority
+markers and Database identities are retained unchanged.
+
+Profiles belong in **separate workspaces**. Changing an initialized mode, fixed
+host/organization, Runtime namespace or ownership namespace is rejected. Legacy
+single-tenant installations are not upgraded by changing a flag: create a fresh
+workspace; no legacy records are imported or discarded.
 
 The S2S credential below is needed for deployment credential injection in the
 current manifest even when you are not using Database-backed workflows.
@@ -276,7 +289,8 @@ is why the function treats these commands differently.
 
 ## 5. Provision the workspace database
 
-**Multi-tenant installations only.** Single-tenant workflows remain on Files.
+**Both profiles.** Self-hosted setup fails closed without verified Database
+indexes and per-connection authority.
 
 App Builder Database is managed by Adobe: there is **one Database per
 workspace**, not one per customer. This application uses `amer` (US storage).
@@ -405,8 +419,8 @@ Run and inspect each result before the next command:
 2. **`schema`** explicitly creates/verifies the required collections/indexes.
    Expect `indexesReady: true` and an empty `missing` array.
 3. **`database-status`** is read-only. Expect `indexesReady: true`, `region:
-   "amer"` and no error. It intentionally reports default `authority: "files"`
-   and `cutoverReady: false`; it is **not** a per-connection routing report.
+   "amer"` and no error. It reports `authority: "database"` and
+   `cutoverReady: false`; it is **not** a per-connection verification report.
 
 An action can return an `error` object even if the CLI invocation itself exits
 successfully. Treat that as failure. Never continue on unverified probe cleanup,
@@ -418,10 +432,11 @@ Re-run schema verification when deploying changes to index requirements.
 
 For **new** multi-tenant customers, administrator registration in step 9
 initializes Database authority and Files routing markers before activating the
-reserved connection. Do not invoke migration `begin`/`step` on a fresh install.
-Existing active Files-backed connections require a separate, disruptive
-[per-connection migration protocol](docs/REFERENCE.md#explicit-operator-protocol);
-neither provisioning nor deployment migrates them.
+reserved connection. Migration `begin`/`step`/`status` commands are no longer
+supported. Existing migrated connections keep their verified Database authority;
+deployment does not rewrite tracking, recreate bindings or delete archived Files
+records. A missing or mismatched authority marker fails explicitly, never selects
+Files, and must not be bypassed by fabricating a marker.
 
 ## 8. Enable publisher administration
 
@@ -530,14 +545,25 @@ See [registration](docs/REFERENCE.md#persistent-registration-and-registered-user
 and [health/repair](docs/REFERENCE.md#authenticated-deletion-registration-health-and-explicit-repair)
 for exact contracts and recovery restrictions.
 
-### Single-tenant: verify the configured connection
+### Self-hosted: administrator initialization and individual sign-in
 
-Sign in to the configured organization and Workfront host through the separate
-add-on. Verify project search, persistent reconnect, upload and approval access.
-Automatic deletion-confirmed shared-link cleanup is optional: configure both
-legacy deletion settings and manually register the two subscriptions using the
-[single-tenant deletion guide](docs/REFERENCE.md#deletion-confirmed-shared-link-cleanup-optional).
-Do not follow the multi-tenant registration flow in this mode.
+After explicit Database/index provisioning, a Workfront **system administrator**
+uses administrator setup in the paired fixed-mode add-on. No hostname,
+organization selector, publisher consent, subscription IDs or webhook secret
+are entered in the panel. The backend verifies the individual/customer, reserves
+one stable connection, enrolls Database and confirms both DOCU/DELETE and
+DOCV/DELETE subscriptions before marking setup ready. Failed setup must reconcile
+this same installation; start a new OAuth authorization rather than replaying a code.
+
+Before completion, normal reads, history, uploads, versions, approvals and
+remembered sign-in are blocked. Authenticated setup/status/diagnostics are the
+only public exceptions. After setup every user signs in individually using
+remembered Web App OAuth or panel-only SPA OAuth. Manual tokens/sessionID are not
+supported product sign-in paths. Both paths return a real `tenantConnection`.
+Keep legacy `WORKFRONT_CUSTOMER_ID` and `WORKFRONT_DELETE_WEBHOOK_TOKEN` empty.
+Database S2S credentials never authorize Workfront user operations.
+
+See the [fixed contracts and teardown](docs/REFERENCE.md#fixed-installation-contracts).
 
 ## 10. Verify before release
 
@@ -546,7 +572,7 @@ Do not follow the multi-tenant registration flow in this mode.
 - [ ] User OAuth callback/scopes and all iframe origin lists match the deployed frontend.
 - [ ] `npm run check`, `npm test` and the configured App Builder build pass.
 - [ ] Deployment succeeds with `--no-publish`; deployed URLs use the right namespace.
-- [ ] Multi-tenant: Database is provisioned in `amer`, ping/probe pass, indexes are ready.
+- [ ] Both profiles: Database is provisioned in `amer`, ping/probe pass, indexes are ready.
 - [ ] Files access, browser staging/CORS, session refresh and worker execution succeed live.
 - [ ] Multi-tenant: connection registration, subscriptions and authenticated deletion delivery are verified.
 - [ ] A test submission and subsequent version/approval operations behave correctly without duplicate provider writes.
@@ -555,7 +581,7 @@ Do not follow the multi-tenant registration flow in this mode.
 
 The manifest schedules tenant deletion and Database recovery every minute, and
 receipt/session/legacy-upload cleanup every 15 minutes. The legacy upload cleanup
-action is single-tenant only and reports an explicit error in multi-tenant mode;
+action does not inspect legacy Files in fixed mode;
 Database staging cleanup runs in the Database recovery sweep. See
 [scheduled diagnostics](docs/REFERENCE.md#scheduled-job-diagnostics) for log
 events and interpretation.
@@ -573,6 +599,40 @@ approval through Adobe Exchange; follow Adobe's
 Publication is a separate, explicitly authorized release step.
 
 ## Updating and switching workspaces
+
+The helper writes `EXPRESS_ADDON_SERVICE_MODE` with the public endpoint and
+OAuth IDs. Same-workspace selection preserves encryption/ownership values.
+Switching clears old S2S aliases rather than reusing another workspace's
+credential. A fixed-mode switch without its new complete Database credential
+fails validation; import/configure that fresh workspace explicitly first.
+The helper never provisions, deploys or publishes.
+
+### Preparing self-hosted uninstall
+
+Use the administrator cleanup UI **before** removing the intended App Builder
+project. Explicit confirmation terminally fences new activity and remembered
+sessions. Continue the same durable job with fresh individual administrator OAuth.
+Unknown provider outcomes and pending activity remain blockers; unrelated
+subscriptions, Workfront documents/approvals and all local tracking are preserved.
+Only verified absence of the owned DOCU/DOCV callbacks yields
+`subscriptionsRemoved: true`. Redeploying cannot undo this terminal state.
+
+Then the operator may remove the intended project/resources manually. Do not
+equate subscription cleanup or project deletion with immediate complete data
+erasure: verify Database/Files resource ownership, retention and deletion behavior
+with current Adobe documentation/support, and perform any separately required
+resource cleanup. No project deletion or live cleanup was performed by this change.
+
+### Canonical development and release handoff
+
+Use one source tree per repository and treat `main` as the intended canonical
+development branch. Changes remain on the integration branch until paired
+frontend/backend validation and **separate release/branch approval**. Inspect
+ancestry and use a non-destructive fast-forward or normal merge; never reset or
+force-push divergent work. Old mode/production branches are historical references.
+Before public release review tracked files, generated bundles **and Git history**
+for private credentials, exports, customer data and logs without printing values.
+Do not publish, change visibility, delete branches or deploy as an implicit setup step.
 
 - **Same workspace:** preserve the encryption key and ownership namespace, update
   configuration as needed, validate, rebuild/redeploy, and verify schema changes.

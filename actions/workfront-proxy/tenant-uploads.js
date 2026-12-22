@@ -51,17 +51,15 @@ async function workerContext (config, tenant, token, dependencies = {}) {
 }
 
 function createTenantUploadService (config, context, dependencies = {}) {
-  if (serviceMode(config) !== 'multiTenant') throw new ProxyError(503, 'TENANT_UPLOADS_UNAVAILABLE', 'Use tenant upload services only in the multiTenant profile.')
+  if (!require('../service-profile').sharedEngine(config)) throw new ProxyError(503, 'TENANT_UPLOADS_UNAVAILABLE', 'Connection-scoped uploads require a supported service profile.')
   const layout = new TenantUploadStore(config, context)
   const tenant = { organizationId: context.organizationId, tenantId: context.tenantId, connectionId: context.connectionId }
   const fetch = dependencies.fetch ?? globalThis.fetch
-  let initialized
   async function storage () {
-    initialized ??= dependencies.store ? Promise.resolve(dependencies.store)
-      : (dependencies.files ? Promise.resolve(dependencies.files)
-        : require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } }))
-        .then(files => new TenantUploadStore(config, context, files, dependencies.storageFetch ?? fetch))
-    return initialized
+    if (!dependencies.store?.repository) {
+      throw new ProxyError(503, 'DATABASE_UNAVAILABLE', 'Tenant uploads require a verified Database workflow store. Legacy Files tracking is not supported.')
+    }
+    return dependencies.store
   }
   async function verifyWorker (token, fresh = false) {
     if (!fresh && dependencies.verifiedWorkerToken === token) return
@@ -108,7 +106,6 @@ function createTenantUploadService (config, context, dependencies = {}) {
   }
 
   async function snapshot (store, uploadId) {
-    if (!store.getIntent) return (await store.read()).data
     const intent = await store.getIntent(uploadId, context.owner)
     return { intents: [intent], uploads: intent.upload ? [intent.upload] : [] }
   }
@@ -116,12 +113,7 @@ function createTenantUploadService (config, context, dependencies = {}) {
     return time('tenant.intent-update', () => updateIntent(store, identifier, change, options, bySubmission))
   }
   async function updateIntent (store, identifier, change, options, bySubmission) {
-    if (store.updateIntent) return store.updateIntent(identifier, context.owner, change, { ...options, bySubmission })
-    return store.edit(data => {
-      const item = bySubmission ? data.intents.find(item => item.owner === context.owner && item.submissionId === identifier)
-        : intentFor(data, identifier)
-      return change(item, data)
-    }, options)
+    return store.updateIntent(identifier, context.owner, change, { ...options, bySubmission })
   }
 
   function confirmVersionIntent (item, result) {
@@ -236,7 +228,7 @@ function createTenantUploadService (config, context, dependencies = {}) {
     },
     async assertTrackedDocument (documentId, versionId) {
       const store = await storage()
-      const intents = store.findTracked ? await store.findTracked(context.owner, documentId, versionId) : (await store.read()).data.intents
+      const intents = await store.findTracked(context.owner, documentId, versionId)
       if (!intents.some(item => item.owner === context.owner && item.phase === 'attached' &&
           item.documentId === documentId && (versionId === undefined || item.documentVersionId === versionId))) {
         throw new ProxyError(403, 'TENANT_DOCUMENT_NOT_TRACKED', 'Version operations require your own confirmed add-on attachment in this customer connection.')
@@ -244,9 +236,8 @@ function createTenantUploadService (config, context, dependencies = {}) {
     },
     async verifyVersionGroup (group) {
       const store = await storage()
-      const data = store.getIntentBySubmission ? null : (await store.read()).data
       for (const file of [...group.files, ...(group.excluded ?? [])]) {
-        const intents = store.getIntentBySubmission ? [await store.getIntentBySubmission(file.submissionId, context.owner)] : data.intents
+        const intents = [await store.getIntentBySubmission(file.submissionId, context.owner)]
         if (!intents.some(item => item && item.owner === context.owner && item.phase === 'attached' &&
             item.submissionId === file.submissionId && item.projectId === group.projectId &&
             item.documentId === file.documentId && item.documentVersionId === file.documentVersionId)) {
@@ -290,9 +281,6 @@ function createTenantUploadService (config, context, dependencies = {}) {
     async confirmVersionAttachment (result, submissionId) {
       if (!ID.test(result?.ID ?? '') || !ID.test(result?.currentVersionID ?? '')) throw unknown()
       return changeIntent(await storage(), submissionId, item => confirmVersionIntent(item, result), undefined, true)
-    },
-    confirmVersionAttachmentInLedger (data, result, submissionId) {
-      confirmVersionIntent(data.intents.find(item => item.owner === context.owner && item.submissionId === submissionId), result)
     },
     async claimApproval (input) {
       await service.authorize()

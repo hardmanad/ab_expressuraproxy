@@ -1,9 +1,6 @@
 const { ProxyError } = require('../approval-proxy/validation')
 const { randomUUID } = require('node:crypto')
-const { UUID } = require('../workfront-proxy/storage')
 const { TenantRegistry, WORKFRONT_HOST } = require('../tenant-registry')
-const { TenantUploadStore } = require('../workfront-proxy/tenant-storage')
-const { createMigrationService } = require('./migration')
 const { ensureIndexes } = require('./schema')
 const { readOne, decodeDatabaseRecord } = require('./repository')
 
@@ -90,6 +87,9 @@ async function verifyDatabaseClient (client) {
 
 function createMaintenance (config, client, dependencies = {}) {
   return async params => {
+    if (require('../service-profile').fixed(config) || dependencies.enforceInstallation) {
+      await require('../fixed-installation').assertInstallation(config, dependencies, { allowIncomplete: true })
+    }
     if (params.operation === 'schema' && Object.keys(params).length === 1) return ensureIndexes(client)
     if (params.operation === 'probe' && Object.keys(params).length === 1) return verifyDatabaseClient(client)
     if (params.operation === 'connection') {
@@ -101,17 +101,20 @@ function createMaintenance (config, client, dependencies = {}) {
       const registry = dependencies.registry ?? new TenantRegistry(config, files, dependencies.fetch)
       const context = await registry.findActiveConnection(params.organizationId)
       if (!context || context.host !== params.host) throw new ProxyError(409, 'TENANT_CONNECTION_CHANGED', 'No active connection matches this organization and host.')
-      const ledger = dependencies.legacyStore ?? new TenantUploadStore(config, context, files, dependencies.fetch)
-      const source = (await ledger.read()).data
-      return {
-        organizationId: context.organizationId, tenantId: context.tenantId, connectionId: context.connectionId,
-        workfrontHost: context.host, state: context.state,
-        migration: source.migration ?? null,
-        retainedIntents: source.intents.length, stagingAllocations: source.uploads.length,
-        inFlight: source.uploads.filter(upload => ['queued', 'uploading'].includes(upload.state)).length +
-          source.intents.filter(intent => intent.phase === 'attaching' || intent.approval?.phase === 'creating').length +
-          (source.versioning?.operation ?? []).filter(operation => operation.value.state === 'writing').length
-      }
+      return require('./routing').withSelectedRepository(config, context, {
+        ...dependencies, files, registry, databaseSession: work => work(client)
+      }, async repository => {
+        const count = async (kind, filter) => (await repository.collection(kind)).countDocuments({ ...repository.scope, ...filter })
+        return {
+          organizationId: context.organizationId, tenantId: context.tenantId, connectionId: context.connectionId,
+          workfrontHost: context.host, state: context.state, authority: 'database', authorityVerified: true,
+          retainedIntents: await count('intents', {}),
+          stagingAllocations: await count('intents', { 'value.upload': { $exists: true } }),
+          inFlight: await count('intents', { $or: [{ uploadState: { $in: ['queued', 'uploading'] } },
+            { phase: 'attaching' }, { 'value.approval.phase': 'creating' }] }) +
+            await count('operations', { state: 'writing' })
+        }
+      })
     }
     if (['retry', 'backlog', 'recoverWriters'].includes(params.operation)) {
       const keys = ['operation', 'organizationId', 'tenantId', 'connectionId', ...(params.operation === 'retry' ? ['jobKey'] : [])]
@@ -127,7 +130,6 @@ function createMaintenance (config, client, dependencies = {}) {
       return require('./routing').withSelectedRepository(config, context, {
         ...dependencies, files, registry, databaseSession: work => work(client)
       }, async repository => {
-        if (!repository) throw new ProxyError(409, 'DATABASE_CUTOVER_REQUIRED', 'Recovery requires verified Database cutover.')
         if (params.operation === 'recoverWriters') return repository.registry.recoverWriters()
         if (params.operation === 'backlog') {
           const collection = await repository.collection('events')
@@ -146,19 +148,8 @@ function createMaintenance (config, client, dependencies = {}) {
         return { requeued: true }
       })
     }
-    const fields = ['operation', 'organizationId', 'tenantId', 'connectionId', 'migrationId']
-    if (!['begin', 'step', 'status'].includes(params.operation) ||
-        Object.keys(params).some(key => ![...fields, 'limit'].includes(key)) ||
-        fields.some(key => typeof params[key] !== 'string') || !UUID.test(params.migrationId)) {
-      throw new ProxyError(400, 'INVALID_INPUT', 'Private maintenance requires an exact connection and migration identity.')
-    }
-    const files = dependencies.files ?? await require('@adobe/aio-lib-files').init({ tvm: { cacheFile: false } })
-    const registry = dependencies.registry ?? new TenantRegistry(config, files, dependencies.fetch)
-    const selected = await registry.connection(params.organizationId, params.connectionId)
-    if (selected.data.tenantId !== params.tenantId) throw new ProxyError(409, 'TENANT_CONNECTION_CHANGED', 'Migration selection changed.')
-    const service = createMigrationService(config, selected.data, client, { ...dependencies, files, registry })
-    return params.operation === 'step' ? service.step(params.migrationId, params.limit === undefined ? 50 : params.limit)
-      : service[params.operation](params.migrationId)
+    throw new ProxyError(400, 'DATABASE_OPERATION_NOT_ALLOWED',
+      'Database maintenance supports schema, probe, connection inspection and retained-job recovery only. Files migration is not supported.')
   }
 }
 
@@ -168,10 +159,10 @@ exports.main = async params => {
   try {
     const config = require('../workfront-proxy/config.json')
     const { clean, databaseSession } = require('./routing').runtimeInputs(params, config, true)
-    return await databaseSession(client => createMaintenance(config, client)(clean))
+    return await databaseSession(client => createMaintenance(config, client, { enforceInstallation: true })(clean))
   } catch (error) {
     return { error: { code: error instanceof ProxyError ? error.code : 'DATABASE_MAINTENANCE_UNAVAILABLE',
-      message: error instanceof ProxyError ? error.message : 'Database maintenance failed; existing source and imported records were kept.',
+      message: error instanceof ProxyError ? error.message : 'Database maintenance failed; retained records were kept.',
       ...(error instanceof ProxyError && error.code === 'DATABASE_RECORD_INVALID' ? {
         validationContext: (error.stack ?? '').split('\n').slice(1, 7).flatMap(line => {
           const frame = /^\s+at (?:async )?(?:new )?([A-Za-z_$][A-Za-z0-9_$.[\]<>]*)/.exec(line)

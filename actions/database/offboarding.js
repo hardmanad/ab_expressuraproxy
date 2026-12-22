@@ -6,7 +6,6 @@ const { subscriptionCounts } = require('../tenant-subscriptions')
 
 async function fenceDatabase (config, context, dependencies, jobId) {
   return withSelectedRepository(config, context, dependencies, async repository => {
-    if (!repository) return null
     await repository.registry.fence(jobId)
     return repository
   })
@@ -14,7 +13,6 @@ async function fenceDatabase (config, context, dependencies, jobId) {
 
 async function databaseAssessment (config, context, dependencies, jobId, registration, inbox, checkedAt, sessionsScanned, subscriptionsDrained) {
   return withSelectedRepository(config, context, dependencies, async repository => {
-    if (!repository) return null
     await repository.registry.fence(jobId)
     await repository.registry.recoverWriters()
     const queued = await bounded((await repository.collection('intents')).find({

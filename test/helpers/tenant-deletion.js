@@ -9,7 +9,7 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), { stat
 const CLIENT = 'synthetic-cleanup-client'
 const TOKEN = `header.${Buffer.from(JSON.stringify({ client_id: CLIENT, type: 'access_token', scope: 'openid profile' })).toString('base64url')}.signature`
 
-async function deletionHarness () {
+async function deletionHarness ({ databaseReady = true } = {}) {
   const h = await integration()
   h.config = { ...h.config, tenantIdentity: { clientIds: [CLIENT] } }
   h.time = Date.now()
@@ -95,6 +95,7 @@ async function deletionHarness () {
       'content-type': 'application/json', 'x-workfront-access-token': 'never-used-private-other-grant' },
     __ow_body: Buffer.from(JSON.stringify(body)).toString('base64')
   })
+  if (databaseReady) await h.cutover()
   return h
 }
 

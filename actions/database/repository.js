@@ -73,8 +73,9 @@ function decodeDatabaseRecord (record) {
 
 class TenantMetadataRepository {
   constructor (client, config, context, registry, signal) {
-    if (config.serviceMode !== 'multiTenant' || typeof registry?.assertActiveConnection !== 'function') throw invalid()
+    if (!require('../service-profile').sharedEngine(config) || typeof registry?.assertActiveConnection !== 'function') throw invalid()
     this.client = client
+    this.serviceMode = config.serviceMode
     this.scope = Object.freeze(scopeOf(config, context))
     this.registry = registry
     this.signal = signal

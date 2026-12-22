@@ -5,7 +5,12 @@ const { runScheduledJob } = require('../scheduled-job')
 function createCleanup (config, dependencies = {}) {
   return () => runScheduledJob('oauth-session-cleanup', dependencies, async ({ requestId }) => {
     try {
-      return { requestId, data: { removed: await createService(config ?? require('./config.json'), dependencies).cleanup() } }
+      const selected = config ?? require('./config.json')
+      if (require('../service-profile').fixed(selected) || dependencies.enforceInstallation) {
+        await require('../fixed-installation').assertInstallation(selected.tenantSetup ?? selected,
+          dependencies, { allowIncomplete: true })
+      }
+      return { requestId, data: { removed: await createService(selected, dependencies).cleanup() } }
     } catch (error) {
       return { requestId, error: {
         code: error instanceof ProxyError ? error.code : 'SESSION_CLEANUP_FAILED',
@@ -17,4 +22,4 @@ function createCleanup (config, dependencies = {}) {
 }
 
 exports.createCleanup = createCleanup
-exports.main = () => createCleanup()()
+exports.main = () => createCleanup(undefined, { enforceInstallation: true })()

@@ -18,27 +18,27 @@ async function bounded (cursor) {
   } finally { await cursor.close() }
 }
 
-async function admitEvents (repository, events, now = Date.now()) {
+async function admitEvents (repository, events, now = Date.now(), checkpoint = false) {
   if (events.length > 1) {
     const normalized = events.map(input => ({ type: input.type, digest: input.digest ?? hash(input.id.toLowerCase()),
       seconds: input.seconds, nano: input.nano })).sort((a, b) => jobKey(a).localeCompare(jobKey(b)))
     const key = hash(JSON.stringify(['batch', normalized]))
     if (!await repository.read('events', key)) await repository.insert('events', key, {
       events: normalized, state: 'pending', availableAt: now, acceptedAt: now, attempts: 0, after: ''
-    })
+    }, { checkpoint })
     return { accepted: events.length }
   }
-  return admitJobs(repository, events, now)
+  return admitJobs(repository, events, now, checkpoint)
 }
 
-async function admitJobs (repository, events, now) {
+async function admitJobs (repository, events, now, checkpoint = false) {
   for (const input of events) {
     const event = { type: input.type, digest: input.digest ?? hash(input.id.toLowerCase()), seconds: input.seconds, nano: input.nano }
     const key = jobKey(event)
     const previous = await repository.read('events', key)
     if (previous) continue
     const value = { ...event, state: 'pending', availableAt: now, acceptedAt: now, attempts: 0, after: '' }
-    try { await repository.insert('events', key, value) } catch (error) {
+    try { await repository.insert('events', key, value, { checkpoint }) } catch (error) {
       const retained = await repository.read('events', key)
       if (!retained || jobKey(retained.value) !== key) throw error
     }
@@ -79,7 +79,8 @@ async function checkpointProof (repository, record, event, key) {
 async function processEvent (repository, key, options = {}) {
   const now = options.now ?? Date.now()
   const control = await repository.read('controls', 'authority')
-  if (control?.value.state !== 'active' || control.value.verified !== true) return { paused: true }
+  const draining = repository.serviceMode === 'singleTenant' && control?.value.state === 'draining'
+  if ((!draining && control?.value.state !== 'active') || control.value.verified !== true) return { paused: true }
   const current = await repository.read('events', key)
   if (!current || !['pending', 'processing'].includes(current.value.state) || current.value.availableAt > now) return { claimed: false }
   const lease = randomUUID()
@@ -87,7 +88,7 @@ async function processEvent (repository, key, options = {}) {
   try {
     claimed = await repository.compareAndSwap('events', key, current.revision, {
       ...current.value, state: 'processing', lease, availableAt: now + 720000, attempts: current.value.attempts + 1
-    })
+    }, { checkpoint: draining })
   } catch (error) {
     if (error.code === 'DATABASE_REVISION_CONFLICT') return { claimed: false }
     throw error
@@ -95,7 +96,7 @@ async function processEvent (repository, key, options = {}) {
   const event = claimed.value
   try {
     if (event.events) {
-      await admitJobs(repository, event.events, event.acceptedAt)
+      await admitJobs(repository, event.events, event.acceptedAt, draining)
       const { lease: ignored, ...rest } = event
       await repository.compareAndSwap('events', key, claimed.revision, { ...rest, state: 'expanded', failures: 0, availableAt: now }, { checkpoint: true })
       return { claimed: true, state: 'expanded', matched: 0 }

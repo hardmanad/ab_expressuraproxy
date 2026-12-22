@@ -6,6 +6,10 @@ const { DeletionStore, validRecord, eraseFile } = require('./tenant-deletion-sto
 const { runScheduledJob } = require('./scheduled-job')
 
 async function scanRecords (config, dependencies, visit) {
+  if (require('./service-profile').fixed(config) || dependencies.enforceInstallation) {
+    await require('./fixed-installation').assertInstallation(config, dependencies, { allowIncomplete: true })
+    if (require('./service-profile').fixed(config)) return
+  }
   const registry = dependencies.registry ?? await createTenantRegistry(config, dependencies)
   const store = new DeletionStore(registry)
   const cursorKey = store.prefix + (dependencies.worker ? 'worker-sweep.json' : 'sweep.json')
@@ -87,4 +91,4 @@ function createCleanup (config, dependencies = {}) {
   })
 }
 exports.createCleanup = createCleanup
-exports.main = () => createCleanup()()
+exports.main = () => createCleanup(undefined, { enforceInstallation: true })()

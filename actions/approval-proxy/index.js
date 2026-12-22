@@ -316,7 +316,9 @@ function createAction (config, dependencies = {}) {
         logResult(logger, input, requestId, started, result)
         return result
       }
-      if (serviceMode(config) === 'multiTenant') {
+      if (dependencies.enforceInstallation) await require('../fixed-installation').assertInstallation(config, dependencies)
+      if (require('../service-profile').sharedEngine(config)) {
+        if (serviceMode(config) === 'singleTenant') await require('../fixed-installation').assertInstallation(config, dependencies)
         const headers = headersOf(params)
         tenantToken(headers)
         const context = dependencies.verifiedTenantContext ?? await resolveWorkfrontTenant(headers, config, dependencies,
@@ -486,7 +488,8 @@ function createAction (config, dependencies = {}) {
 
 exports.main = params => {
   const config = require('./config.json')
+  config.serviceMode ??= 'singleTenant'
   const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config)
-  return createAction(config, { databaseSession })(clean)
+  return createAction(config, { databaseSession, enforceInstallation: true })(clean)
 }
 exports.createAction = createAction

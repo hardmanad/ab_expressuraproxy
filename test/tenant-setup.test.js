@@ -12,7 +12,9 @@ const session = { userID: 'c'.repeat(32), customerID: customerId, isAdmin: true,
 const config = prepareConfiguration({
   WORKFRONT_HOST: 'legacy.my.workfront.adobe.com', IMS_ORG_ID: A,
   OAUTH_WEB_CLIENT_ID: 'synthetic-web-client', OAUTH_SPA_CLIENT_ID: CLIENT,
-  WORKFRONT_OWNER_NAMESPACE: 'synthetic-environment', SERVICE_MODE: 'multiTenant'
+  WORKFRONT_OWNER_NAMESPACE: 'synthetic-environment', SERVICE_MODE: 'multiTenant',
+  ADOBE_S2S_CLIENT_ID: 'synthetic-db-client', ADOBE_S2S_CLIENT_SECRET: 'synthetic-db-secret',
+  ADOBE_S2S_SCOPES: 'openid,AdobeID', AIO_DB_REGION: 'amer'
 })['workfront-proxy']
 const token = (claims = {}) => ['synthetic-header', Buffer.from(JSON.stringify({
   type: 'access_token', client_id: CLIENT, scope: 'openid profile', ...claims

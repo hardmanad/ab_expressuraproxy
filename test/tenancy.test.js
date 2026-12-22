@@ -15,7 +15,9 @@ const ORG_B = '000000000000000000000002@AdobeOrg'
 const environment = {
   WORKFRONT_HOST: 'legacy.my.workfront.adobe.com', IMS_ORG_ID: ORG_A,
   OAUTH_WEB_CLIENT_ID: 'synthetic-web-client', OAUTH_SPA_CLIENT_ID: 'synthetic-spa-client',
-  WORKFRONT_OWNER_NAMESPACE: 'synthetic-service-environment', SERVICE_MODE: 'multiTenant'
+  WORKFRONT_OWNER_NAMESPACE: 'synthetic-service-environment', SERVICE_MODE: 'multiTenant',
+  ADOBE_S2S_CLIENT_ID: 'synthetic-db-client', ADOBE_S2S_CLIENT_SECRET: 'synthetic-db-secret',
+  ADOBE_S2S_SCOPES: 'openid,AdobeID', AIO_DB_REGION: 'amer'
 }
 const configs = prepareConfiguration(environment)
 const connections = new Map([
@@ -417,7 +419,10 @@ test('build configuration rejects misspelled profiles and propagates the opt-in 
   for (const [action, config] of Object.entries(configs)) {
     if (action !== 'publisher-admin') assert.equal(config.serviceMode, 'multiTenant')
   }
-  for (const [action, config] of Object.entries(prepareConfiguration({ ...environment, SERVICE_MODE: undefined }))) {
+  const fixed = prepareConfiguration({ ...environment, SERVICE_MODE: 'singleTenant',
+    ADOBE_S2S_CLIENT_ID: 'synthetic-database-client', ADOBE_S2S_CLIENT_SECRET: 'synthetic-private-secret',
+    ADOBE_S2S_SCOPES: 'openid,AdobeID', AIO_DB_REGION: 'amer' })
+  for (const [action, config] of Object.entries(fixed)) {
     if (action === 'publisher-admin') continue
     assert.equal(config.serviceMode, 'singleTenant')
   }

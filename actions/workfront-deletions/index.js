@@ -17,7 +17,7 @@ function createWebhook (config, secret, dependencies = {}) {
     let result
     try {
       validateConfig(config)
-      if (serviceMode(config) === 'multiTenant') {
+      if (require('../service-profile').sharedEngine(config)) {
         let timer
         const controller = new AbortController()
         const data = await Promise.race([
@@ -72,7 +72,8 @@ function createWebhook (config, secret, dependencies = {}) {
 
 exports.main = params => {
   const config = require('./config.json')
+  config.serviceMode ??= 'singleTenant'
   const { clean, databaseSession } = require('../database/routing').runtimeInputs(params, config)
-  return createWebhook(config, clean.WORKFRONT_DELETE_WEBHOOK_TOKEN, { databaseSession })(clean)
+  return createWebhook(config, clean.WORKFRONT_DELETE_WEBHOOK_TOKEN, { databaseSession, enforceInstallation: true })(clean)
 }
 exports.createWebhook = createWebhook

@@ -46,7 +46,8 @@ function environmentUpdates (credentials, previous, switching, mode) {
       ? credentials.namespace : previous.WORKFRONT_OWNER_NAMESPACE,
     OAUTH_TOKEN_ENCRYPTION_KEY: switching || !previous.OAUTH_TOKEN_ENCRYPTION_KEY
       ? randomBytes(32).toString('hex') : previous.OAUTH_TOKEN_ENCRYPTION_KEY,
-    ...(switching ? { WORKFRONT_CUSTOMER_ID: '', WORKFRONT_DELETE_WEBHOOK_TOKEN: '' } : {})
+    ...(switching ? { WORKFRONT_CUSTOMER_ID: '', WORKFRONT_DELETE_WEBHOOK_TOKEN: '',
+      ADOBE_S2S_CLIENT_ID: '', ADOBE_S2S_CLIENT_SECRET: '', ADOBE_S2S_SCOPES: '' } : {})
   }
 }
 
@@ -124,6 +125,7 @@ function importWorkspace (file, frontend, mode) {
   const updates = environmentUpdates(credentials, previous, switching, mode)
   prepareConfiguration({ ...previous, ...updates })
   const publicUpdates = {
+    EXPRESS_ADDON_SERVICE_MODE: mode,
     EXPRESS_ADDON_PROXY_BASE_URL: `https://${credentials.namespace}.adobeioruntime.net/api/v1/web/expressuraproxy`,
     EXPRESS_ADDON_OAUTH_SPA_CLIENT_ID: credentials.spaClientId,
     EXPRESS_ADDON_OAUTH_WEB_CLIENT_ID: credentials.webClientId,

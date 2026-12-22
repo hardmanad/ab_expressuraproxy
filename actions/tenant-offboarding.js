@@ -2,7 +2,6 @@ const { createHash, randomUUID } = require('node:crypto')
 const { ProxyError } = require('./approval-proxy/validation')
 const { createTenantRegistry, connectionRevision, connectionBindingHash, ORGANIZATION } = require('./tenant-registry')
 const { UUID } = require('./workfront-proxy/storage')
-const { TenantUploadStore } = require('./workfront-proxy/tenant-storage')
 const { TenantSubscriptionStore, subscriptionCounts } = require('./tenant-subscriptions')
 const { drainSessionPage } = require('./oauth-session/drain')
 
@@ -25,34 +24,6 @@ function validateTarget (input, operation) {
       (operation !== 'get' && (typeof input.revision !== 'string' || !HASH.test(input.revision))) ||
       (start ? typeof input.idempotencyKey !== 'string' || !UUID.test(input.idempotencyKey)
         : !stateChange && (typeof input.jobId !== 'string' || !UUID.test(input.jobId)))) throw invalid()
-}
-
-function drainAssessment (uploads, registration, inbox, checkedAt, sessionsScanned, subscriptionsDrained) {
-  const pendingVersions = new Set((uploads.versioning?.operation ?? [])
-    .filter(item => ['writing', 'confirmed', 'outcomeUnknown'].includes(item.value.state)).map(item => `${item.owner}:${item.id}`))
-  for (const item of uploads.versioning?.target ?? []) {
-    if (item.value.state === 'writing') pendingVersions.add(`${item.owner}:${item.value.operationId}`)
-  }
-  const counts = {
-    queuedUploads: uploads.uploads.filter(item => item.state === 'queued').length,
-    cancelledUploads: uploads.uploads.filter(item => item.state === 'failed' && item.error.code === 'TENANT_OFFBOARDING_CANCELLED').length,
-    runningUploads: uploads.uploads.filter(item => item.state === 'uploading').length,
-    uncertainUploads: uploads.intents.filter(item => item.phase === 'uploadUnknown').length,
-    pendingAttachments: uploads.intents.filter(item => ['attaching', 'attachmentUnknown'].includes(item.phase)).length,
-    pendingApprovals: uploads.intents.filter(item => ['creating', 'unknown'].includes(item.approval?.phase)).length,
-    pendingVersions: pendingVersions.size,
-    ...subscriptionCounts(registration),
-    pendingEvents: inbox.events.length, retainedIntents: uploads.intents.length
-  }
-  const capabilityExpiresAt = Math.max(0, ...uploads.uploads.map(item => item.capabilityExpiresAt ?? 0)) || null
-  const blockers = ['REMOTE_CLEANUP_AUTHORIZATION_REQUIRED', 'RETENTION_POLICY_REQUIRED']
-  if (!sessionsScanned) blockers.push('SESSION_DRAIN_UNVERIFIED')
-  if (!subscriptionsDrained) blockers.push('SUBSCRIPTION_DRAIN_UNVERIFIED')
-  if (['queuedUploads', 'runningUploads', 'uncertainUploads', 'pendingAttachments', 'pendingApprovals',
-    'pendingVersions', 'subscriptionOperations', 'uncertainSubscriptions'].some(key => counts[key] > 0)) blockers.push('WORK_PENDING')
-  if (capabilityExpiresAt > checkedAt) blockers.push('CAPABILITIES_OUTSTANDING')
-  if (counts.pendingEvents) blockers.push('EVENTS_PENDING')
-  return { version: 1, checkedAt, counts, capabilityExpiresAt, blockers }
 }
 
 function offboardingSummary (connection) {
@@ -228,11 +199,9 @@ function createOffboardingService (config, dependencies = {}) {
       if (connectionRevision(current, claim) !== input.revision) throw changed()
       const files = await filesForDrain()
       const fetch = dependencies.registryFetch ?? store.transport.fetch
-      const uploads = new TenantUploadStore(config, current.data, files, fetch)
       const subscriptions = new TenantSubscriptionStore(config, files, fetch)
       const now = dependencies.now ?? Date.now
       const registration = await subscriptions.get(subscriptions.route(current.data))
-      let inbox = await subscriptions.inbox(subscriptions.route(current.data))
       if (registration && !store.matches(current.data, registration.data.connection)) {
         throw new ProxyError(503, 'TENANT_SUBSCRIPTIONS_INVALID', 'The managed subscription binding does not match the offboarding connection. Existing records were kept.')
       }
@@ -240,23 +209,10 @@ function createOffboardingService (config, dependencies = {}) {
       const subscriptionsDrained = !current.data.subscriptionWriters?.length &&
         (progress?.state === 'not_configured' ? !registration
           : progress?.state === 'fenced' && registration?.data.offboarding?.jobId === input.jobId && !registration.data.claim)
-      const database = await require('./database/offboarding').databaseAssessment(config, current.data, {
+      const assessment = await require('./database/offboarding').databaseAssessment(config, current.data, {
         ...dependencies, files, registry: store, storageFetch: fetch
-      }, input.jobId, registration?.data, inbox.data, now(),
+      }, input.jobId, registration?.data, null, now(),
       current.data.offboarding.sessionDrain?.state === 'scanned' && !current.data.sessionWriters?.length, subscriptionsDrained)
-      if (database) {
-        await store.put(store.organizationKey(input.imsOrgId), {
-          ...current.data, offboarding: { ...current.data.offboarding, assessment: database }
-        }, current.etag)
-        return describe(store, await selectedJob(store, input))
-      }
-      // These CAS fences close stale-reader admission races in each local record, not across all stores.
-      await uploads.fenceOffboarding(input.jobId, now())
-      await subscriptions.fenceInbox(current.data, input.jobId, now())
-      const uploadState = await uploads.read()
-      inbox = await subscriptions.inbox(subscriptions.route(current.data))
-      const assessment = drainAssessment(uploadState.data, registration?.data, inbox.data, now(),
-        current.data.offboarding.sessionDrain?.state === 'scanned' && !current.data.sessionWriters?.length, subscriptionsDrained)
       const latest = await selectedJob(store, input)
       if (latest.data.metadataWriters?.length && !assessment.blockers.includes('WORK_PENDING')) assessment.blockers.push('WORK_PENDING')
       await store.put(store.organizationKey(input.imsOrgId), {
