@@ -4,26 +4,32 @@ const { time } = require('../timing')
 
 const unavailable = () => new ProxyError(503, 'DATABASE_UNAVAILABLE',
   'The publisher database could not be verified. No fallback is permitted after cutover.')
-const invalid = () => new ProxyError(503, 'DATABASE_BINDING_INVALID',
-  'The database credentials do not match the configured publisher Runtime workspace.')
+const invalid = bindingCheck => new ProxyError(503, 'DATABASE_BINDING_INVALID',
+  'The database credentials do not match the configured publisher Runtime workspace.', { bindingCheck })
 
 async function withDatabase (config, trustedInputs, work, dependencies = {}) {
   const signal = dependencies.signal
   signal?.throwIfAborted()
   validateDatabaseConfiguration(config)
   const runtime = dependencies.runtime ?? process.env
-  if (runtime.__OW_NAMESPACE !== config.namespace || !runtime.__OW_ACTIVATION_ID ||
-      runtime.AIO_DEV || runtime.AIO_DB_ENDPOINT ||
-      (runtime.AIO_DB_ENVIRONMENT && runtime.AIO_DB_ENVIRONMENT !== 'prod') ||
-      !trustedInputs || typeof trustedInputs !== 'object') throw invalid()
+  if (runtime.__OW_NAMESPACE !== config.namespace) throw invalid('runtime.namespace')
+  if (!runtime.__OW_ACTIVATION_ID) throw invalid('runtime.activation')
+  if (runtime.AIO_DEV) throw invalid('runtime.local-development')
+  if (runtime.AIO_DB_ENDPOINT) throw invalid('runtime.endpoint-override')
+  if (runtime.AIO_DB_ENVIRONMENT && runtime.AIO_DB_ENVIRONMENT !== 'prod') throw invalid('runtime.environment')
+  if (!trustedInputs || typeof trustedInputs !== 'object') throw invalid('credentials.missing')
   // Only Runtime-injected credentials or private final deployment inputs supply this object.
   const scopes = typeof trustedInputs.ADOBE_S2S_SCOPES === 'string'
     ? trustedInputs.ADOBE_S2S_SCOPES.split(/[,\s]+/).filter(Boolean).sort() : []
   if (typeof trustedInputs.ADOBE_S2S_CLIENT_ID !== 'string' ||
-      require('node:crypto').createHash('sha256').update(trustedInputs.ADOBE_S2S_CLIENT_ID).digest('hex') !== config.clientIdDigest ||
-      trustedInputs.IMS_ORG_ID !== config.organizationId ||
-      typeof trustedInputs.ADOBE_S2S_CLIENT_SECRET !== 'string' || !trustedInputs.ADOBE_S2S_CLIENT_SECRET.trim() ||
-      JSON.stringify(scopes) !== JSON.stringify([...config.scopes].sort())) throw invalid()
+      require('node:crypto').createHash('sha256').update(trustedInputs.ADOBE_S2S_CLIENT_ID).digest('hex') !== config.clientIdDigest) {
+    throw invalid('credentials.client')
+  }
+  if (trustedInputs.IMS_ORG_ID !== config.organizationId) throw invalid('credentials.organization')
+  if (typeof trustedInputs.ADOBE_S2S_CLIENT_SECRET !== 'string' || !trustedInputs.ADOBE_S2S_CLIENT_SECRET.trim()) {
+    throw invalid('credentials.secret')
+  }
+  if (JSON.stringify(scopes) !== JSON.stringify([...config.scopes].sort())) throw invalid('credentials.scopes')
   let client
   let result
   let primary
@@ -40,7 +46,8 @@ async function withDatabase (config, trustedInputs, work, dependencies = {}) {
     const db = await time('database.init',
       () => lib.init({ token: token.access_token, region: config.region, ow: { namespace: config.namespace } }))
     signal?.throwIfAborted()
-    if (db.region !== config.region || db.runtimeNamespace !== config.namespace) throw invalid()
+    if (db.region !== config.region) throw invalid('database.region')
+    if (db.runtimeNamespace !== config.namespace) throw invalid('database.namespace')
     client = await time('database.connect', () => db.connect())
     signal?.throwIfAborted()
     result = await time('database.work', () => work(client))

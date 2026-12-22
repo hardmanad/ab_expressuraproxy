@@ -30,18 +30,19 @@ function harness (responses = [], validateIMS) {
   const calls = []
   const authCalls = []
   const logs = []
+  const errors = []
   const fetch = async (url, options) => {
     calls.push({ url: String(url), ...options })
     assert.ok(responses.length, 'Unexpected upstream request or retry')
     const next = responses.shift()
     return typeof next === 'function' ? next(url, options) : next
   }
-  const logger = { info: value => logs.push(value), error: value => logs.push(value) }
+  const logger = { info: value => logs.push(value), error: value => { logs.push(value); errors.push(JSON.parse(value)) } }
   const authenticate = async headers => {
     authCalls.push(headers)
     if (validateIMS) await validateIMS(headers)
   }
-  return { calls, authCalls, logs, action: createAction(config, { fetch, logger, validateIMS: authenticate }) }
+  return { calls, authCalls, logs, errors, action: createAction(config, { fetch, logger, validateIMS: authenticate }) }
 }
 
 test('pins project searches and encodes decoded filters exactly once without forwarding IMS or cookies', async () => {
@@ -73,6 +74,38 @@ test('pins project searches and encodes decoded filters exactly once without for
   assert.equal(result.headers.Vary, 'Origin')
   assert.ok(!JSON.stringify(h.logs).includes('someone'))
   assert.ok(!JSON.stringify(h.logs).includes('sensitive-token'))
+})
+
+test('read-only DNS failures are actionable and logged at error level without raw network details', async () => {
+  const h = harness([() => {
+    throw new TypeError('private-network-details wf-sensitive-token', {
+      cause: Object.assign(new Error('private cause'), { code: 'ENOTFOUND' })
+    })
+  }])
+  const result = await h.action(params())
+  assert.equal(result.statusCode, 502)
+  assert.equal(result.body.error.code, 'WORKFRONT_HOST_NOT_FOUND')
+  assert.equal(result.body.error.reconciliationRequired, false)
+  const logs = h.logs.map(line => JSON.parse(line))
+  assert.equal(logs.length, 1)
+  assert.deepEqual(h.errors, logs)
+  assert.equal(logs[0].event, 'request.failed')
+  assert.equal(logs[0].requestId, result.body.requestId)
+  assert.equal(logs[0].code, result.body.error.code)
+  assert.equal(h.calls.length, 1)
+  assert.ok(!JSON.stringify(h.logs).includes('private'))
+  assert.ok(!JSON.stringify(h.logs).includes('sensitive-token'))
+})
+
+test('DNS failure for a write preserves uncertain-outcome reconciliation instead of suggesting safe retry', async () => {
+  const h = harness([() => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('DNS failure'), { code: 'ENOTFOUND' }) })
+  }])
+  const result = await h.action(params({ ...search, path: 'TASK', method: 'POST', body: { name: 'Example' } }))
+  assert.equal(result.body.error.code, 'WORKFRONT_OUTCOME_UNKNOWN')
+  assert.equal(result.body.error.reconciliationRequired, true)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.errors[0].requestId, result.body.requestId)
 })
 
 test('generic aliases, two unrelated resources, CRUD and business actions share form transport', async () => {

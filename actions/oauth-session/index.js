@@ -5,6 +5,7 @@ const { parseBody, validateIdentityConfig } = require('../workfront-proxy/valida
 const { validateConfig: validateOrigins } = require('../oauth-code-exchange')
 const { secrets, createService } = require('./session')
 const { WORKFRONT_HOST } = require('../tenant-registry')
+const { withTimingContext, setTimingContext } = require('../timing')
 
 const HEADERS = ['content-type']
 const FIELDS = new Set(['__ow_method', '__ow_headers', '__ow_body', '__ow_path', '__ow_query',
@@ -74,19 +75,23 @@ function checkRequest (params, config, headers) {
 function createAction (config, dependencies = {}) {
   const service = createService(config, dependencies)
   const logger = dependencies.logger ?? createLogger('expressuraproxy/oauth-session', { level: 'debug' })
-  return async params => {
+  return params => withTimingContext({ action: 'oauth-session' }, async () => {
     const requestId = randomUUID()
+    setTimingContext({ requestId })
     const started = Date.now()
     const headers = params.__ow_headers && typeof params.__ow_headers === 'object' && !Array.isArray(params.__ow_headers)
       ? Object.fromEntries(Object.entries(params.__ow_headers).map(([key, value]) => [key.toLowerCase(), value])) : {}
     let statusCode = 200
     let body
+    let operation = 'invalid'
     try {
       const input = checkRequest(params, config, headers)
       if (!input) body = { requestId, data: { preflight: true } }
       else {
+        operation = input.operation
+        setTimingContext({ operation })
         const credentials = secrets(params)
-        const data = await service.execute(input, headers, credentials)
+        const data = await service.execute(input, headers, credentials, requestId)
         body = { requestId, data }
       }
     } catch (failure) {
@@ -94,7 +99,9 @@ function createAction (config, dependencies = {}) {
         : new ProxyError(503, 'SESSION_UNAVAILABLE', 'The session operation could not be confirmed. Start a new sign-in.')
       statusCode = error.status
       body = { requestId, error: {
-        code: error.code, message: error.message, retryable: false, reconciliationRequired: error.reconciliationRequired === true
+        code: error.code, message: error.message, retryable: false, reconciliationRequired: error.reconciliationRequired === true,
+        ...(error.upstreamStatus !== undefined ? { upstreamStatus: error.upstreamStatus } : {}),
+        ...(error.setupStage !== undefined ? { setupStage: error.setupStage } : {})
       } }
     }
     const responseHeaders = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache', Vary: 'Origin' }
@@ -104,9 +111,16 @@ function createAction (config, dependencies = {}) {
         'Access-Control-Allow-Headers': HEADERS.join(', ')
       })
     }
-    logger.info(JSON.stringify({ requestId, status: statusCode, durationMs: Date.now() - started }))
+    const log = JSON.stringify({
+      event: body.error ? 'request.failed' : 'request.completed', action: 'oauth-session',
+      activationId: process.env.__OW_ACTIVATION_ID,
+      requestId, operation, status: statusCode, durationMs: Date.now() - started,
+      code: body.error?.code, upstreamStatus: body.error?.upstreamStatus, setupStage: body.error?.setupStage
+    })
+    if (body.error) logger.error(log)
+    else logger.info(log)
     return { statusCode, headers: responseHeaders, body }
-  }
+  }, dependencies.timingLogger)
 }
 
 exports.validateConfig = validateConfig

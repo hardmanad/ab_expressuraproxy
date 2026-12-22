@@ -461,6 +461,10 @@ decoded JWT, or shell profile guess as the subject. Normal Adobe login and
 catalog visibility do not themselves grant publisher API access.
 
 This origin policy is independent of the three Express add-on origin lists.
+If a catalog launch stays on the Experience Cloud spinner, verify the deployed
+UI completes its shell bootstrap with `runtime.done()`; changing backend origin
+allowlists will not dismiss that spinner. Redeploy the publisher extension after
+UI changes, then close and relaunch the catalog app to load the new assets.
 The customer list does not refresh automatically. Use its Refresh button for
 current registrations, session counts and cleanup progress; server-side cleanup
 continues even when the displayed list is unchanged.
@@ -610,6 +614,7 @@ destination configuration is coherent. See
 | Database authentication/binding failure | Same-workspace S2S credential, complete scopes, Data Services API, publisher org, Runtime namespace and `amer`; refresh tokens after API changes |
 | Provisioning reports HTTP 403 while the Database exists | Check `status` before retrying; I/O Management API / `adobeio_api` may be missing for activity logging |
 | Database region mismatch | Compare manifest, `AIO_DB_REGION` and provisioned region. Do not delete an existing Database as a quick fix; plan recovery with its data owner |
+| `DATABASE_BINDING_INVALID` | Invoke the private `database-status` action. Its credential-safe `error.bindingCheck` identifies the failed Runtime, credential, or Database binding check without returning credential values. Correct the deployment configuration; do not disable binding validation |
 | Registration fails after provisioning | Deploy first, run probe/schema/status, inspect the sanitized error and resume the original pending connection |
 | Sign-in succeeds but requests fail | Adobe login does not imply Workfront access; verify customer/organization/session and readiness errors |
 | Browser CORS failure | Exact iframe origins in the correct independent allowlists; redeploy after changes; never remove authentication to test |

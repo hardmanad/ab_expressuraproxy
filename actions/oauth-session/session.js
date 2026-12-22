@@ -1,4 +1,4 @@
-const { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv } = require('node:crypto')
+const { randomBytes, createHash, createCipheriv, createDecipheriv } = require('node:crypto')
 const { ProxyError, serviceMode } = require('../approval-proxy/validation')
 const { readBody } = require('../approval-proxy/transport')
 const { verifiedOwner } = require('../workfront-proxy/identity')
@@ -134,13 +134,13 @@ function createService (config, dependencies = {}) {
       throw error(403, 'SESSION_BINDING_MISMATCH', 'The saved Workfront connection was replaced. Start a new sign-in.')
     }
   }
-  async function verifyTokenOwner (token, owner, host, expectedTenant) {
+  async function verifyTokenOwner (token, owner, host, expectedTenant, requestId) {
     if (multiTenant) {
       const headers = { authorization: `Bearer ${token.accessToken}` }
       const services = dependencies.identityServices?.(headers) ??
         require('../workfront-proxy').createIdentityServices(headers, {
           ...config, tenantIdentity: { clientIds: [config.clientId] }
-        }, fetch, randomUUID())
+        }, fetch, requestId)
       const verified = await verifyWorkfrontIdentity(headers, host, config, services)
       const connection = await findTenantConnection(verified.organizationId, config, dependencies)
       assertRegisteredBinding(connection, verified)
@@ -179,7 +179,7 @@ function createService (config, dependencies = {}) {
     return { ...metadata(record), state: 'revoked', expiresAt: record.expiresAt, binding: record.binding, owner: record.owner }
   }
   return {
-    async execute (input, headers, credentials) {
+    async execute (input, headers, credentials, requestId) {
       const tenantOperation = input.operation.endsWith('Tenant')
       if (multiTenant !== tenantOperation) throw error(503, 'TENANT_SESSION_UNAVAILABLE', 'Legacy sessions and tenant sessions are separate.')
       if (multiTenant && (typeof input.host !== 'string' || !WORKFRONT_HOST.test(input.host))) {
@@ -201,14 +201,14 @@ function createService (config, dependencies = {}) {
           }
           const setupHeaders = { authorization: `Bearer ${token.accessToken}` }
           const services = dependencies.identityServices?.(setupHeaders) ??
-            require('../workfront-proxy').createIdentityServices(setupHeaders, setupConfig, fetch, randomUUID())
+            require('../workfront-proxy').createIdentityServices(setupHeaders, setupConfig, fetch, requestId)
           const verified = await verifyWorkfrontIdentity(setupHeaders, input.host, setupConfig, services, true)
           const connection = await registerWorkfrontConnection(setupConfig, verified, dependencies)
           assertRegisteredBinding(connection, verified)
           await provisionWorkfrontConnection(setupConfig, connection, services.session?.sessionID,
             credentials.key.toString('hex'), { ...dependencies, fetch })
         }
-        const { owner, tenant } = await verifyTokenOwner(token, undefined, input.host)
+        const { owner, tenant } = await verifyTokenOwner(token, undefined, input.host, undefined, requestId)
         const bound = binding(owner, headers.origin, tenant)
         const sessionId = randomBytes(32).toString('base64url')
         const id = hash(sessionId)
@@ -252,7 +252,7 @@ function createService (config, dependencies = {}) {
         }
         const token = open(id, record, credentials.key)
         if (token.accessExpiresAt > now() + 60000) {
-          if (multiTenant) await verifyTokenOwner(token, record.owner, input.host, record.tenant)
+          if (multiTenant) await verifyTokenOwner(token, record.owner, input.host, record.tenant, requestId)
           if (multiTenant) await currentTenant(record.tenant)
           return result(input.sessionId, record, token)
         }
@@ -269,7 +269,7 @@ function createService (config, dependencies = {}) {
           if (multiTenant) await currentTenant(record.tenant)
           fresh = await tokenRequest({ grant_type: 'refresh_token', refresh_token: token.refreshToken,
             scope: SCOPES.join(',') }, credentials, token.scope)
-          await verifyTokenOwner(fresh, record.owner, input.host, record.tenant)
+          await verifyTokenOwner(fresh, record.owner, input.host, record.tenant, requestId)
           if (record.expiresAt <= now()) throw invalidSession()
         } catch (failure) {
           // A failed/uncertain grant is terminal, even if this conditional cleanup itself fails.

@@ -222,8 +222,14 @@ async function performApiRequest (input, token, fetch, timeout, requestId) {
       if (error.code === 'WORKFRONT_RESPONSE_INVALID' && !readOnly(input)) throw uncertain(status)
       throw error
     }
-    if (error instanceof SyntaxError || controller.signal.aborted || error instanceof TypeError || error?.code === 'ECONNRESET') {
+    if (error instanceof SyntaxError || controller.signal.aborted || error instanceof TypeError ||
+        ['ECONNRESET', 'ENOTFOUND'].includes(error?.code)) {
       if (!readOnly(input)) throw uncertain(status)
+      if (!controller.signal.aborted && (error.code === 'ENOTFOUND' || error.cause?.code === 'ENOTFOUND')) {
+        throw new ProxyError(502, 'WORKFRONT_HOST_NOT_FOUND',
+          'The Workfront hostname could not be resolved. Check your customer subdomain for spelling errors and sign in again.',
+          { upstreamStatus: status })
+      }
       const code = error instanceof SyntaxError ? 'WORKFRONT_RESPONSE_INVALID' : controller.signal.aborted ? 'WORKFRONT_TIMEOUT' : 'WORKFRONT_UNAVAILABLE'
       const message = error instanceof SyntaxError ? 'Workfront returned malformed JSON.' : controller.signal.aborted ? 'The Workfront request timed out.' : 'The Workfront connection failed.'
       throw new ProxyError(code === 'WORKFRONT_TIMEOUT' ? 504 : 502, code, message, { upstreamStatus: status })
@@ -537,7 +543,6 @@ function createAction (config, dependencies = {}) {
       }
     } catch (error) {
       const failure = error instanceof ProxyError ? error : new ProxyError(500, 'INTERNAL_ERROR', 'The Workfront proxy could not complete the request.')
-      if (!(error instanceof ProxyError)) logger.error(JSON.stringify({ requestId, code: 'INTERNAL_ERROR' }))
       const body = { requestId, error: {
         code: failure.code, message: failure.message, retryable: failure.retryable,
         reconciliationRequired: failure.reconciliationRequired
@@ -560,11 +565,15 @@ function createAction (config, dependencies = {}) {
         }
       }, headers.origin, config)
     }
-    logger.info(JSON.stringify({
+    const log = JSON.stringify({
+      event: result.body.error ? 'request.failed' : 'request.completed', action: 'workfront-proxy',
+      activationId: process.env.__OW_ACTIVATION_ID,
       requestId, operation: input?.operation ?? 'invalid', durationMs: Date.now() - started,
       status: result.statusCode, code: result.body.error?.code, upstreamStatus: result.body.error?.upstreamStatus,
       setupStage: result.body.error?.setupStage, subscriptionChecks: result.body.error?.subscriptionChecks
-    }))
+    })
+    if (result.body.error) logger.error(log)
+    else logger.info(log)
     return result
   })))
 }

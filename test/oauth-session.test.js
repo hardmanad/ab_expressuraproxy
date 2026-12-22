@@ -52,19 +52,21 @@ function harness (options = {}) {
   let timestamp = 1800000000000
   const calls = []
   const logs = []
+  const errors = []
   const authCalls = []
   const action = createAction(options.config ?? config, {
     ...options.dependencies,
     store, now: () => timestamp,
     validateInvocation: async headers => { authCalls.push(headers); await options.authenticate?.(headers) },
     verifiedOwner: async headers => headers.authorization === 'Bearer express-user-b' || headers.authorization === 'Bearer wrong-user-token' ? 'user-b' : 'user-a',
-    logger: { info: value => logs.push(value) },
+    logger: { info: value => logs.push(value), error: value => { logs.push(value); errors.push(JSON.parse(value)) } },
+    timingLogger: { debug: value => logs.push(value) },
     fetch: async (url, request) => {
       calls.push({ url, request })
       return options.reply ? options.reply(url, request, calls.length) : json(token)
     }
   })
-  return { store, calls, logs, authCalls, action, advance: ms => { timestamp += ms }, now: () => timestamp,
+  return { store, calls, logs, errors, authCalls, action, advance: ms => { timestamp += ms }, now: () => timestamp,
     start: async () => {
       const response = await action(params(exchange))
       assert.equal(response.statusCode, 200, JSON.stringify(response.body))
@@ -408,6 +410,73 @@ test('default tenant session verification validates the Web App grant and uses o
     for (const privateValue of [accessToken, token.refresh_token, 'synthetic-user']) {
       assert.ok(!JSON.stringify(h.logs).includes(privateValue))
     }
+})
+
+test('tenant DNS failures log the displayed request ID at error level and correlate nested identity reads without credentials', async () => {
+  const accessToken = 'header.' + Buffer.from(JSON.stringify({
+    client_id: config.clientId, type: 'access_token', scope: SCOPES.join(',')
+  })).toString('base64url') + '.signature'
+  const h = tenantHarness({
+    dependencies: { identityServices: undefined },
+    reply: (url, request) => {
+      const parsed = new URL(url)
+      if (parsed.pathname === '/ims/token/v3') return json({ ...token, access_token: accessToken })
+      if (parsed.pathname === '/ims/validate_token/v1') return json({ valid: true })
+      if (parsed.pathname === '/ims/userinfo/v2') return json({ sub: 'private-subject' })
+      throw new TypeError(`getaddrinfo ENOTFOUND ${config.host} ${request.headers.Authorization}`, {
+        cause: Object.assign(new Error('private network details'), { code: 'ENOTFOUND' })
+      })
+    }
+  })
+  const result = await h.action(params({ ...exchange, operation: 'exchangeTenant', host: config.host }))
+  assert.equal(result.statusCode, 502)
+  assert.equal(result.body.error.code, 'WORKFRONT_HOST_NOT_FOUND')
+  assert.equal(result.body.error.setupStage, 'current-customer lookup')
+  assert.match(result.body.error.message, /customer subdomain/)
+  assert.equal(h.errors.length, 1)
+  assert.deepEqual(h.errors[0], {
+    event: 'request.failed', action: 'oauth-session', requestId: result.body.requestId,
+    operation: 'exchangeTenant', status: 502, durationMs: h.errors[0].durationMs,
+    code: 'WORKFRONT_HOST_NOT_FOUND', setupStage: 'current-customer lookup'
+  })
+  const timings = h.logs.map(line => JSON.parse(line)).filter(log => log.event === 'performance.timing')
+  assert.ok(timings.some(log => log.stage === 'identity.workfront-customer' && log.outcome === 'error'))
+  assert.ok(timings.some(log => log.stage === 'workfront.rest'))
+  assert.ok(timings.every(log => log.requestId === result.body.requestId && log.operation === 'exchangeTenant'))
+  assert.equal(h.calls.length, 5)
+  assert.equal(h.store.records.size, 0)
+  for (const secret of [accessToken, token.refresh_token, exchange.code, exchange.codeVerifier,
+    defaults.OAUTH_WEB_CLIENT_SECRET, defaults.OAUTH_TOKEN_ENCRYPTION_KEY, 'private-subject', 'private network details']) {
+    assert.ok(!JSON.stringify(h.logs).includes(secret))
+    assert.ok(!JSON.stringify(result).includes(secret))
+  }
+})
+
+test('fresh remembered tenant sign-in accepts either Express redirect without changing registration or reusing the previous grant', async () => {
+  const h = tenantHarness()
+  const first = await h.start()
+  const result = await h.action(params({
+    ...exchange, operation: 'exchangeTenant', host: config.host,
+    redirectUri: 'https://new.express.adobe.com/static/oauth-redirect.html'
+  }))
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.body.data.connection, first.connection)
+  assert.notEqual(result.body.data.sessionId, first.sessionId)
+  assert.equal(new URLSearchParams(h.calls[1].request.body).get('redirect_uri'),
+    'https://new.express.adobe.com/static/oauth-redirect.html')
+  assert.equal(h.errors.length, 0)
+})
+
+test('session validation and unexpected failures emit safe error records with the returned code', async () => {
+  for (const unexpected of [false, true]) {
+    const h = harness(unexpected ? { store: { get: async () => { throw new Error('private-storage-details') } } } : {})
+    const result = await h.action(params(unexpected ? { operation: 'resume', sessionId: 's'.repeat(43) } : { operation: 'unknown' }))
+    assert.equal(h.errors.length, 1)
+    assert.equal(h.errors[0].event, 'request.failed')
+    assert.equal(h.errors[0].requestId, result.body.requestId)
+    assert.equal(h.errors[0].code, unexpected ? 'SESSION_UNAVAILABLE' : 'INVALID_INPUT')
+    assert.ok(!JSON.stringify(h.logs).includes('private-storage-details'))
+  }
 })
 
 test('exchange encrypts all credentials at rest and returns only the stable opaque session plus access token', async () => {
@@ -802,7 +871,7 @@ test('deployment protects environment-referenced secret defaults and never bundl
   const action = manifest.split('          oauth-session:\n')[1].split('          oauth-session-cleanup:\n')[0]
   assert.match(action, /runtime: nodejs:22/)
   assert.match(action, /final: true/)
-  assert.match(action, /logs: 0/)
+  assert.match(action, /logs: 10/)
   assert.match(action, /OAUTH_WEB_CLIENT_SECRET: \$OAUTH_WEB_CLIENT_SECRET/)
   assert.match(action, /OAUTH_TOKEN_ENCRYPTION_KEY: \$OAUTH_TOKEN_ENCRYPTION_KEY/)
   for (const serviceMode of ['singleTenant', 'multiTenant']) {

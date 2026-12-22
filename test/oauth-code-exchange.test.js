@@ -24,11 +24,12 @@ function params (body = input, headers = {}, extra = {}) {
 function harness (reply = () => json(token), configuration = config) {
   const calls = []
   const logs = []
+  const errors = []
   return {
-    calls, logs,
+    calls, logs, errors,
     action: createAction(configuration, {
       fetch: async (...args) => { calls.push(args); return reply(...args) },
-      logger: { info: value => logs.push(value), error: value => logs.push(value) }
+      logger: { info: value => logs.push(value), error: value => { logs.push(value); errors.push(JSON.parse(value)) } }
     })
   }
 }
@@ -59,6 +60,21 @@ test('exchanges PKCE codes for the fixed Adobe client and projects only access-t
       assert.ok(!JSON.stringify(h.logs).includes(secret))
     }
     assert.ok(!JSON.stringify(result.body).includes('not-for-browser'))
+  }
+})
+
+test('rejected exchanges log a safe failure event with the displayed request ID and upstream status', async () => {
+  const h = harness(() => json({ error: `private-provider-details ${input.code}` }, 403))
+  const result = await h.action(params())
+  const failures = h.logs.map(line => JSON.parse(line)).filter(log => log.event === 'request.failed')
+  assert.equal(failures.length, 1)
+  assert.deepEqual(h.errors, failures)
+  assert.equal(failures[0].requestId, result.body.requestId)
+  assert.equal(failures[0].code, 'OAUTH_EXCHANGE_REJECTED')
+  assert.equal(failures[0].status, 400)
+  assert.equal(failures[0].upstreamStatus, 403)
+  for (const secret of [input.code, input.codeVerifier, 'private-provider-details']) {
+    assert.ok(!JSON.stringify(h.logs).includes(secret))
   }
 })
 

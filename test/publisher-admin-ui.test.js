@@ -21,6 +21,85 @@ const customer = {
 }
 const customerPage = (customers = [customer], nextCursor = null) => ({ environment: 'Stage', customers, nextCursor })
 
+function shellHarness (runtime, timers = { setTimeout, clearTimeout }) {
+  const source = fs.readFileSync(path.resolve(__dirname, '../src/dx-excshell-1/web-src/src/shell.js'), 'utf8')
+    .replace(/^import .+\n/gm, '').replace(/^export /gm, '')
+  const sandbox = vm.createContext({
+    window: { self: {}, top: {} },
+    getEMR: () => ({}),
+    init: callback => callback(runtime),
+    ...timers
+  })
+  vm.runInContext(source, sandbox)
+  return sandbox.connectShell
+}
+
+test('shell bootstrap dismisses the host spinner without waiting for context or API work', async () => {
+  const listeners = new Map()
+  const contexts = []
+  let doneCalls = 0
+  const runtime = {
+    on: (name, handler) => listeners.set(name, handler),
+    off: name => listeners.delete(name),
+    done: () => {
+      assert.deepEqual([...listeners.keys()], ['ready', 'configuration'])
+      doneCalls++
+      return Promise.resolve()
+    }
+  }
+  const dispose = await shellHarness(runtime)(value => contexts.push(value), assert.fail)
+  assert.equal(doneCalls, 1)
+  assert.equal(contexts.length, 0)
+  listeners.get('ready')(context)
+  listeners.get('configuration')({ ...context, imsToken: 'renewed-token' })
+  assert.deepEqual(contexts.map(value => value.imsToken), ['sensitive-token', 'renewed-token'])
+  assert.equal(doneCalls, 1)
+  dispose()
+  assert.equal(listeners.size, 0)
+})
+
+test('already configured shell still dismisses the host spinner and supplies its context', async () => {
+  let doneCalls = 0
+  const contexts = []
+  const runtime = {
+    configured: true, lastConfigurationPayload: context,
+    on () {}, off () {}, done: () => { doneCalls++ }
+  }
+  const dispose = await shellHarness(runtime)(value => contexts.push(value), assert.fail)
+  assert.equal(doneCalls, 1)
+  assert.equal(contexts[0].imsOrg, context.imsOrg)
+  dispose()
+})
+
+test('shell completion failures surface once and release listeners and the context timeout', async () => {
+  for (const asynchronous of [false, true]) {
+    const error = new Error('Shell completion failed')
+    const errors = []
+    const contexts = []
+    const listeners = new Map()
+    let cleared = 0
+    const runtime = {
+      configured: true, lastConfigurationPayload: context,
+      on: (name, handler) => listeners.set(name, handler),
+      off: name => listeners.delete(name),
+      done: () => {
+        if (asynchronous) return Promise.reject(error)
+        throw error
+      }
+    }
+    const dispose = await shellHarness(runtime, {
+      setTimeout: () => 1, clearTimeout: () => { cleared++ }
+    })(value => contexts.push(value), error => errors.push(error))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(errors, [error])
+    assert.equal(listeners.size, 0)
+    assert.ok(cleared > 0)
+    if (!asynchronous) assert.equal(contexts.length, 0)
+    dispose()
+    assert.equal(errors.length, 1)
+  }
+})
+
 const disablingAccess = { ...listingAccess, permissions: ['customers:read', 'customers:offboard'],
   capabilities: { ...listingAccess.capabilities, customerDisabling: true } }
 const enablingAccess = { ...disablingAccess, capabilities: { ...disablingAccess.capabilities, customerEnabling: true } }

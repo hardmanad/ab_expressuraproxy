@@ -31,7 +31,9 @@ exports.main = async params => {
     // Never return the raw SDK error or invocation inputs.
     return { error: {
       code: error instanceof ProxyError ? error.code : 'DATABASE_UNAVAILABLE',
-      message: error instanceof ProxyError ? error.message : 'Database diagnostics are unavailable. Files remains authoritative.'
+      message: error instanceof ProxyError ? error.message : 'Database diagnostics are unavailable. Files remains authoritative.',
+      ...(error instanceof ProxyError && error.code === 'DATABASE_BINDING_INVALID'
+        ? { bindingCheck: error.bindingCheck } : {})
     } }
   }
 }

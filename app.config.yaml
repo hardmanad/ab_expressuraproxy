@@ -124,7 +124,7 @@ application:
             limits:
               timeout: 120000
               memory: 256
-              logs: 0
+              logs: 10
             annotations:
               final: true
               web-custom-options: true
@@ -147,7 +147,7 @@ application:
             limits:
               timeout: 60000
               memory: 256
-              logs: 0
+              logs: 10
             annotations:
               web-custom-options: true
           approval-proxy:

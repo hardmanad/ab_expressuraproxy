@@ -142,7 +142,6 @@ function createAction (config, dependencies = {}) {
       }
     } catch (error) {
       if (!(error instanceof ProxyError)) {
-        logger.error(JSON.stringify({ requestId, code: 'INTERNAL_ERROR' }))
         error = new ProxyError(500, 'INTERNAL_ERROR', 'The OAuth exchange could not complete.')
       }
       result = response(error.status, { requestId, error: {
@@ -150,7 +149,14 @@ function createAction (config, dependencies = {}) {
         ...(error.upstreamStatus !== undefined ? { upstreamStatus: error.upstreamStatus } : {})
       } }, headers.origin, config)
     }
-    logger.info(JSON.stringify({ requestId, status: result.statusCode, durationMs: Date.now() - started }))
+    const log = JSON.stringify({
+      event: result.body.error ? 'request.failed' : 'request.completed', action: 'oauth-code-exchange',
+      activationId: process.env.__OW_ACTIVATION_ID,
+      requestId, status: result.statusCode, durationMs: Date.now() - started,
+      code: result.body.error?.code, upstreamStatus: result.body.error?.upstreamStatus
+    })
+    if (result.body.error) logger.error(log)
+    else logger.info(log)
     return result
   }
 }

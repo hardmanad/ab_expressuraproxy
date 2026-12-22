@@ -217,22 +217,33 @@ test('database connection binds trusted aliases to the publisher, pins amer, clo
   assert.equal(h.calls.at(-1), 'close')
   await assert.rejects(withDatabase(config, environment, async () => { throw failure() }, auth.dependencies), error =>
     error.code === 'DATABASE_UNAVAILABLE' && !JSON.stringify(error).includes(environment.ADOBE_S2S_CLIENT_SECRET))
-  for (const runtime of [
-    { __OW_NAMESPACE: 'another-workspace' }, { __OW_ACTIVATION_ID: '' },
-    { AIO_DEV: 'true' }, { AIO_DB_ENDPOINT: 'https://unexpected.example.com' }, { AIO_DB_ENVIRONMENT: 'stage' }
+  for (const [runtime, bindingCheck] of [
+    [{ __OW_NAMESPACE: 'another-workspace' }, 'runtime.namespace'], [{ __OW_ACTIVATION_ID: '' }, 'runtime.activation'],
+    [{ AIO_DEV: 'true' }, 'runtime.local-development'],
+    [{ AIO_DB_ENDPOINT: 'https://unexpected.example.com' }, 'runtime.endpoint-override'],
+    [{ AIO_DB_ENVIRONMENT: 'stage' }, 'runtime.environment']
   ]) {
     await assert.rejects(withDatabase(config, environment, assert.fail, {
       ...auth.dependencies, runtime: { ...auth.dependencies.runtime, ...runtime }
-    }), { code: 'DATABASE_BINDING_INVALID' })
+    }), { code: 'DATABASE_BINDING_INVALID', bindingCheck })
   }
-  for (const changed of [{ ADOBE_S2S_CLIENT_ID: 'other' }, { IMS_ORG_ID: context(2).organizationId },
-    { ADOBE_S2S_SCOPES: 'openid' }]) {
-    await assert.rejects(withDatabase(config, { ...environment, ...changed }, assert.fail, auth.dependencies), { code: 'DATABASE_BINDING_INVALID' })
+  for (const [changed, bindingCheck] of [
+    [{ ADOBE_S2S_CLIENT_ID: 'other' }, 'credentials.client'],
+    [{ IMS_ORG_ID: context(2).organizationId }, 'credentials.organization'],
+    [{ ADOBE_S2S_CLIENT_SECRET: '' }, 'credentials.secret'],
+    [{ ADOBE_S2S_SCOPES: 'openid' }, 'credentials.scopes']
+  ]) {
+    await assert.rejects(withDatabase(config, { ...environment, ...changed }, assert.fail, auth.dependencies),
+      { code: 'DATABASE_BINDING_INVALID', bindingCheck })
   }
   await assert.rejects(withDatabase(config, environment, assert.fail, {
     ...auth.dependencies,
     libDb: { init: async () => ({ region: 'emea', runtimeNamespace: config.namespace }) }
-  }), { code: 'DATABASE_BINDING_INVALID' })
+  }), { code: 'DATABASE_BINDING_INVALID', bindingCheck: 'database.region' })
+  await assert.rejects(withDatabase(config, environment, assert.fail, {
+    ...auth.dependencies,
+    libDb: { init: async () => ({ region: config.region, runtimeNamespace: 'another-workspace' }) }
+  }), { code: 'DATABASE_BINDING_INVALID', bindingCheck: 'database.namespace' })
 })
 
 test('connection cleanup failure never reports success and preserves a sanitized primary failure', async () => {

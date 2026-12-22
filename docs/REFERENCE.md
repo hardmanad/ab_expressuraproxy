@@ -109,6 +109,38 @@ worker invocation means a bounded pass completed, not that every queued job or
 organization deletion has finished. Absence of `scheduled_job.started` points to
 timer/rule activation or log forwarding/capture, not an idle sweep.
 
+## Connection error diagnostics
+
+The `oauth-session` and `oauth-code-exchange` actions retain up to 10 MB of
+Runtime logs per activation. Both actions and `workfront-proxy` emit
+`request.failed` at **error** level for every rejected request, including expected
+validation/provider failures. Successful requests emit `request.completed` at
+info level. Records include the response `requestId`, action, HTTP status,
+duration, error code and, when available, operation, upstream status, setup stage
+and Runtime activation ID. Session identity/Workfront timings use that same
+request ID, not a separate generated identifier.
+
+No request/response bodies, codes/verifiers, tokens, session capabilities,
+identity details, raw exception messages or stack traces are logged. Runtime
+activation inputs/results have separate retention risks described below.
+Deploy the updated actions and log limits; verify the namespace's New Relic
+forwarding destination and ingestion filters admit error-level records.
+
+```sql
+FROM Log SELECT message
+WHERE message LIKE '%<displayed-request-id>%'
+SINCE 1 hour ago LIMIT 100
+```
+
+If a new failure appears in Runtime logs but not New Relic, investigate forwarding,
+filters and the selected namespace/time window. Old session/exchange failures
+with `logs: 0` cannot be recovered from application stdout logs.
+`WORKFRONT_HOST_NOT_FOUND` means DNS could not resolve the requested Workfront
+host: check the customer subdomain spelling, then perform a fresh sign-in.
+Both Express OAuth redirects are supported; a fresh sign-in from
+`new.express.adobe.com` does not require re-registering the Workfront customer.
+Remembered session capabilities remain bound to their original iframe origin.
+
 ## Upload performance diagnostics
 
 Application loggers currently run at `debug` for the performance investigation.
@@ -2752,9 +2784,10 @@ callers can forge Origin. Apply gateway rate limiting/abuse controls before publ
 distribution. Existing Workfront and approval actions retain their IMS/org checks
 and are not relaxed.
 
-**Credential retention:** the action sets `logs: 0` and application logging contains
-only request ID, response status and duration, never input bodies or tokens.
-However, `logs: 0` does **not** prevent Runtime activation input/result retention.
+**Credential retention:** the action retains up to 10 MB of credential-safe
+application logs per activation; see Connection error diagnostics above.
+Application logging never includes input bodies or tokens. The log allowance
+does **not** prevent Runtime activation input/result retention.
 The activation can contain the temporary code/verifier and returned access token.
 Restrict namespace deployment and activation-reader access, and verify Adobe Runtime
 retention controls before production use. The browser keeps the returned token only
@@ -2992,12 +3025,13 @@ activations and storage usage, especially during outages or large backlogs.
 Never use `public/` Files paths. Provider grants, storage backups/versioning and
 Adobe activation retention have independent lifecycles.
 
-**Activation retention warning:** `logs: 0` prevents action stdout retention,
-not activation **inputs/results**. Runtime activation records can include secret
+**Activation retention warning:** the session action retains up to 10 MB of
+credential-safe application logs; this does not restrict activation **inputs/results**.
+Runtime activation records can include secret
 defaults, code/verifier, the opaque session credential and returned access token.
 Restrict namespace administrators and activation readers, verify Adobe retention
 controls before production and never export unredacted activations. Application
-logs contain request ID/status/duration only. Local build/deployment metadata is
+logs contain only the allowlisted diagnostics described above. Local build/deployment metadata is
 also sensitive: keep `.env`, `.aio`, generated manifests and `dist/` ignored,
 restrict local permissions, and do not publish configuration snapshots.
 No deployment or live authenticated/provider-write validation is part of the
@@ -3167,7 +3201,8 @@ missing-resource and HTTP-200 business errors are never empty success.
 Timeout/connection/malformed-response failures for mutations or unverified GET
 actions return `WORKFRONT_OUTCOME_UNKNOWN` and require reconciliation using
 resource identifiers. Known GET search/count/report/metadata failures use
-`WORKFRONT_TIMEOUT`, `WORKFRONT_UNAVAILABLE` or `WORKFRONT_RESPONSE_INVALID`.
+`WORKFRONT_TIMEOUT`, `WORKFRONT_UNAVAILABLE`, `WORKFRONT_HOST_NOT_FOUND` (DNS
+name not found) or `WORKFRONT_RESPONSE_INVALID`.
 Rate limits preserve only a validated `Retry-After` delay (at most one day);
 it is not permission to repeat an uncertain mutation.
 
