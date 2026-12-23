@@ -52,8 +52,8 @@ supportability is not the same as Adobe's public Unified Approvals gateway.
 
 | Mode | Use it for | Database requirement |
 | --- | --- | --- |
-| `singleTenant` (self-hosted, fresh only) | One immutable configured Adobe organization and Workfront host; administrator initialization | Required; complete steps 5 and 7 before administrator setup |
-| `multiTenant` (experimental) | Publisher-hosted, individually verified customer connections | Required for **new** customer registration; complete steps 5 and 7 before onboarding |
+| `singleTenant` (self-hosted) | One immutable configured Adobe organization and Workfront host; administrator initialization | Required; complete steps 5 and 7 before administrator setup |
+| `multiTenant` (experimental) | Publisher-hosted, individually verified customer connections | Required for all customers; complete steps 5 and 7 before onboarding |
 
 Set `SERVICE_MODE` explicitly in step 4. A workspace named `MultitenantStage`
 does not enable multi-tenant mode. Multi-tenant registration, subscriptions,
@@ -64,18 +64,14 @@ before a pilot. Do not interpret a successful deployment as production approval.
 Both profiles use the same optimized individual-OAuth upload/version/approval,
 Database tracking and managed deletion engine. Internal `tenant*` names mean an
 immutable storage binding, not that self-hosted deployments accept other organizations.
-Both modes require verified Database workflow authority. Legacy Files-backed
-tenant tracking and its migration commands have been removed; all existing
-tenants must already be migrated before upgrading. Existing completed authority
-markers and Database identities are retained unchanged.
+Both modes require verified Database workflow authority for every activated
+connection.
 
 Profiles belong in **separate workspaces**. Changing an initialized mode, fixed
-host/organization, Runtime namespace or ownership namespace is rejected. Legacy
-single-tenant installations are not upgraded by changing a flag: create a fresh
-workspace; no legacy records are imported or discarded.
+host/organization, Runtime namespace or ownership namespace is rejected.
 
 The S2S credential below is required in both profiles for Database access and
-deployment credential injection. There is no Files-only workflow profile.
+deployment credential injection.
 
 ## 2. Create the Adobe project and credentials
 
@@ -271,7 +267,7 @@ both modes; multi-tenant customer destinations come from verified registrations.
 | `ADOBE_S2S_*` | From this workspace's S2S credential, never Web App/SPA values. Backend-only, including in CI |
 | `AIO_ims_config_current` | Use `cli` for this guide's interactive deployment login; imported credential contexts may remain present without being selected |
 | `AIO_DB_REGION` | Must be `amer`; other regions supported by Adobe are **not supported by this application** |
-| Legacy deletion settings | Leave **both** empty initially. Multi-tenant subscriptions generate their own per-subscription secrets |
+| `WORKFRONT_CUSTOMER_ID`, `WORKFRONT_DELETE_WEBHOOK_TOKEN` | Leave **both** empty. Managed subscriptions generate their own per-subscription secrets |
 
 Generate and store the encryption key through a private cryptographic generator
 or password-manager workflow (for example, `openssl rand -hex 32` in a private
@@ -338,8 +334,8 @@ technical-account entries does not select the right S2S credential.
 
 ## 5. Provision the workspace database
 
-**Both profiles.** Self-hosted setup fails closed without verified Database
-indexes and per-connection authority.
+**Required for both profiles and all customers.** Setup and normal operations
+require verified Database indexes and per-connection authority.
 
 App Builder Database is managed by Adobe: there is **one Database per
 workspace**, not one per customer. This application uses `amer` (US storage).
@@ -506,13 +502,13 @@ Run and inspect each result before the next command:
 2. **`schema`** explicitly creates/verifies the required collections/indexes.
    Expect `indexesReady: true` and an empty `missing` array.
 3. **`database-status`** is read-only. Expect `indexesReady: true`, `region:
-   "amer"` and no error. It reports `authority: "database"` and
-   `cutoverReady: false`; it is **not** a per-connection verification report.
+   "amer"`, `authority: "database"` and no error. It is **not** a per-connection
+   verification report.
    Its `remaining` list is a generic checklist; `operator-index-setup` can remain
    present after successful schema setup. Use `indexesReady` and `missing` to
    determine index readiness, not that label.
 
-For a fresh self-hosted workspace, these maintenance operations can establish
+For a self-hosted workspace, these maintenance operations can establish
 the immutable installation marker. Finalize its mode, host, organization and
 ownership namespace before invoking them.
 
@@ -536,13 +532,11 @@ Indexes are maintained by [the schema helper](actions/database/schema.js),
 not by deployment hooks. Do not manually add TTL indexes to durable records.
 Re-run schema verification when deploying changes to index requirements.
 
-For **new** multi-tenant customers, administrator registration in step 9
+For multi-tenant customers, administrator registration in step 9
 initializes Database authority and Files routing markers before activating the
-reserved connection. Migration `begin`/`step`/`status` commands are no longer
-supported. Existing migrated connections keep their verified Database authority;
-deployment does not rewrite tracking, recreate bindings or delete archived Files
-records. A missing or mismatched authority marker fails explicitly, never selects
-Files, and must not be bypassed by fabricating a marker.
+reserved connection. Every activated connection requires verified Database
+authority. A missing or mismatched authority marker fails explicitly and must
+not be bypassed by fabricating a marker.
 
 ## 8. Enable publisher administration
 
@@ -699,7 +693,7 @@ remembered sign-in are blocked. Authenticated setup/status/diagnostics are the
 only public exceptions. After setup every user signs in individually using
 remembered Web App OAuth or panel-only SPA OAuth. Manual tokens/sessionID are not
 supported product sign-in paths. Both paths return a real `tenantConnection`.
-Keep legacy `WORKFRONT_CUSTOMER_ID` and `WORKFRONT_DELETE_WEBHOOK_TOKEN` empty.
+Keep `WORKFRONT_CUSTOMER_ID` and `WORKFRONT_DELETE_WEBHOOK_TOKEN` empty.
 Database S2S credentials never authorize Workfront user operations.
 
 See the [fixed contracts and teardown](docs/REFERENCE.md#fixed-installation-contracts).
@@ -719,9 +713,8 @@ See the [fixed contracts and teardown](docs/REFERENCE.md#fixed-installation-cont
 - [ ] Runtime timers/rules execute and failures are visible in the configured logs.
 
 The manifest schedules tenant deletion and Database recovery every minute, and
-receipt/session/legacy-upload cleanup every 15 minutes. The legacy upload cleanup
-action does not inspect legacy Files in fixed mode;
-Database staging cleanup runs in the Database recovery sweep. See
+receipt/session cleanup every 15 minutes. Database staging cleanup runs in the
+Database recovery sweep. See
 [scheduled diagnostics](docs/REFERENCE.md#scheduled-job-diagnostics) for log
 events and interpretation.
 
@@ -774,11 +767,10 @@ helper. It never provisions, deploys or publishes.
 
 ### Read-only installation and Database compatibility preflight
 
-An existing workspace can have current Database indexes and migrated tenants but
-still fail the unified release's immutable installation guard. An incompatible
-profile marker, legacy integration Files, or another ownership scope can block
-normal operations. A successful deployment or publisher customer listing does
-not verify this compatibility.
+A workspace must satisfy both Database readiness checks and the immutable
+installation guard. An incompatible profile marker or another ownership scope
+can block normal operations. A successful deployment or publisher customer
+listing does not verify this compatibility.
 
 Use the separate private `installation-preflight` action before upgrading existing
 workload actions. It shares the new code's installation, Database binding, index
@@ -892,9 +884,9 @@ Interpret the returned JSON, not just the CLI exit code:
 - `installationCompatible: true`: the exact installation guard permits this
   configuration. An absent marker reports `markerWouldBeCreated: true`, but
   this checker does not create it or test write permissions.
-- `installationCompatible: false`: do not upgrade yet. `profile-identity`
-  reports mismatched field names; `legacy-files` reports nonempty legacy prefixes
-  and counts; `registry-ownership` reports conflicting registry entries.
+- `installationCompatible: false`: do not upgrade yet. Inspect the reported
+  failures; `profile-identity` reports mismatched field names and
+  `registry-ownership` reports conflicting registry entries.
 - `installationCompatible: null`, an error, or no completed result: inconclusive.
   Resolve namespace, credentials, invalid inventories, transport or execution
   failures before proceeding. Do not treat a failed inspection as approval.
@@ -926,9 +918,8 @@ Confirmed failed tenant checks also count as inspected, not as compatible.
 Proceed only when both compatibility fields are `true` and the expected
 registration inventory is present. No completed JSON result is not approval.
 This checker does not test write permissions, session decryption, subscription
-health or Workfront provider behavior. Existing `database-status` and
-`database-maintenance` actions can still contain older code; their outputs do
-not describe this candidate checker. Verify a small end-to-end upload after an
+health or Workfront provider behavior. Its results describe only this checker,
+not the other deployed actions. Verify a small end-to-end upload after an
 approved upgrade.
 
 Do not bypass the installation guard or delete the profile marker as a
